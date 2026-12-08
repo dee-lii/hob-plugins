@@ -1,6 +1,10 @@
 import { strict as assert } from "node:assert";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { createStateStore } from "../state-store.mjs";
 import {
   aesEcbPaddedSize,
   buildClientVersion,
@@ -12,6 +16,7 @@ import {
 } from "../ilink-crypto.mjs";
 import { encodeQrMatrix, renderQrPngBuffer, renderQrPngDataUri, renderQrSvg, renderQrText } from "../qr-encode.mjs";
 import {
+  extractMarkdownImages,
   formatApprovalMessage,
   formatJobMessage,
   formatWeixinMarkdown,
@@ -141,4 +146,41 @@ test("Markdown 清理、切片、审批格式化与解析", () => {
     body: "修一下构建",
   });
   assert.equal(parseAssistantMention("普通文本 @开发", assistants), null);
+
+  const withImg = extractMarkdownImages("先看结果：\n![图表](https://example.com/a.png)\n完成。");
+  assert.deepEqual(withImg.imageUrls, ["https://example.com/a.png"]);
+  assert.ok(!withImg.text.includes("https://example.com/a.png"));
+
+  const bigCode = ["```js", ...Array.from({ length: 40 }, (_, i) => `const line${i} = "value_${i}";`), "```"].join("\n");
+  const codeChunks = splitWeixinText(bigCode, 220);
+  assert.ok(codeChunks.length >= 2);
+  for (const chunk of codeChunks) {
+    const fenceCount = (chunk.match(/```/g) || []).length;
+    assert.equal(fenceCount % 2, 0, `unbalanced code fences in chunk:\n${chunk}`);
+  }
+});
+
+test("state-store 兼容迁移旧 credentials.json 并支持引用消息缓存", () => {
+  const dir = mkdtempSync(join(tmpdir(), "hob-wx-store-"));
+  try {
+    writeFileSync(join(dir, "credentials.json"), JSON.stringify({
+      botToken: "tok-legacy",
+      accountId: "bot-legacy",
+      boundUserId: "u-legacy",
+    }));
+    writeFileSync(join(dir, "sync-buf.txt"), "buf-123\n");
+    writeFileSync(join(dir, "context-tokens.json"), JSON.stringify({ "u-legacy": "ctx-legacy" }));
+
+    const store = createStateStore(dir);
+    const accounts = store.loadAccounts();
+    assert.equal(accounts.length, 1);
+    assert.equal(accounts[0].accountId, "bot-legacy");
+    assert.equal(accounts[0].syncBuf, "buf-123");
+    assert.equal(accounts[0].contextTokens["u-legacy"], "ctx-legacy");
+
+    store.saveQuoteEntry("999001", "上一条历史文本");
+    assert.equal(store.getQuoteEntry("999001"), "上一条历史文本");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1,11 +1,13 @@
 /**
- * 微信官方 ClawBot <-> Hob 主助手双向桥接核心：
- * - 管理微信二维码扫码登录与凭据持久化
- * - 维持 iLink getupdates 长轮询，将微信消息/图片/文件/审批回复/斜杠命令转给 Hob
- * - 订阅 Hob /api/events SSE，实时回传主助手回复、审批请求、后台任务通知与文件媒体
+ * 微信官方 ClawBot <-> Hob 多助手双向桥接核心：
+ * - 支持多微信 ClawBot 账号并发长轮询（每个账号可独立绑定默认助手）
+ * - 支持单微信 Bot 内通过 /assistants、/use、@助手名、/watch 路由任意 Hob 助手
+ * - 支持二维码扫码绑定、一次性配对码（pairing）、白名单（allowlist）权限控制
+ * - 支持外链图片自动转微信原生图片、300ms 分片防限流、代码块安全切片
+ * - 支持 typing_ticket 10 分钟缓存刷新、审批暂停自动取消 typing、svr_id 引用还原
  */
-import { randomUUID } from "node:crypto";
-import { extname, basename } from "node:path";
+import { randomBytes, randomUUID } from "node:crypto";
+import { basename, extname } from "node:path";
 import {
   DEFAULT_BOT_TYPE,
   DEFAULT_ILINK_BASE_URL,
@@ -17,6 +19,7 @@ import {
   UploadMediaType,
 } from "./ilink-client.mjs";
 import {
+  extractMarkdownImages,
   formatApprovalMessage,
   formatJobMessage,
   formatWeixinMarkdown,
@@ -28,6 +31,10 @@ import {
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
 const VIDEO_EXTS = new Set([".mp4", ".mov", ".m4v", ".webm"]);
+const TYPING_TICKET_TTL_MS = 10 * 60_000;
+const CHUNK_DELAY_MS = 300;
+const MAX_REMOTE_IMAGE_BYTES = 15 * 1024 * 1024;
+
 const MIME_BY_EXT = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -121,7 +128,7 @@ export function createWeixinBridge({
   store,
   ilink,
   hob,
-  qrPage,
+  fetch: fetchImpl = globalThis.fetch,
   log = (...args) => console.error("[weixin-clawbot]", ...args),
   onAuthChanged,
 }) {
@@ -131,18 +138,25 @@ export function createWeixinBridge({
   const defaultBaseUrl = (config.baseUrl || DEFAULT_ILINK_BASE_URL).trim();
   const configuredAllowIds = parseAllowList(config.allowUserIds);
   const configuredPushTarget = (config.pushTargetUserId || "").trim();
+  const dmPolicy = ["owner", "pairing", "allowlist"].includes(config.dmPolicy) ? config.dmPolicy : "owner";
   const notifyJobEvents = config.notifyJobEvents !== false;
   const sendTypingEnabled = config.sendTyping !== false;
 
-  let credentials = store.loadCredentials();
-  if (!credentials && config.manualBotToken?.trim()) {
-    credentials = {
+  const chunkDelayMs = typeof config.chunkDelayMs === "number" ? config.chunkDelayMs : CHUNK_DELAY_MS;
+
+  // 多账号加载与手动 BOT_TOKEN 兼容
+  let accounts = store.loadAccounts();
+  if (accounts.length === 0 && config.manualBotToken?.trim()) {
+    const seeded = store.upsertAccount({
+      accountId: "manual-bot",
       botToken: config.manualBotToken.trim(),
-      accountId: "manual-token",
       baseUrl: defaultBaseUrl,
       boundUserId: configuredAllowIds[0] || configuredPushTarget || "",
-      source: "config",
-    };
+      defaultAssistantId,
+      syncBuf: "",
+      contextTokens: {},
+    });
+    accounts = [seeded];
   }
 
   const persisted = store.loadBridgeState();
@@ -150,30 +164,32 @@ export function createWeixinBridge({
   const pushedApprovalIds = new Set(persisted.pushedApprovalIds);
   const pushedJobStates = new Map(Object.entries(persisted.pushedJobStates || {}));
   let lastActiveUserId = persisted.lastActiveUserId || "";
-  let activeAssistantId = persisted.activeAssistantId || defaultAssistantId;
+  let lastActiveAccountId = persisted.lastActiveAccountId || "";
+  const activeAssistantByAccount = { ...(persisted.activeAssistantByAccount || {}) };
+  const pairedUsersByAccount = { ...(persisted.pairedUsersByAccount || {}) };
   const watchedAssistants = new Set([
     defaultAssistantId,
-    activeAssistantId,
+    ...accounts.map((a) => a.defaultAssistantId || defaultAssistantId),
+    ...Object.values(activeAssistantByAccount),
     ...(persisted.watchedAssistantIds || []),
   ]);
+
   const assistantsCache = new Map();
   const seededAssistants = new Set();
-
   const seenInboundMsgIds = new Set();
   const pendingApprovals = new Map();
   const typingTicketCache = new Map();
-  let lastTypingSentAt = 0;
+  const lastTypingSentAt = new Map();
 
   let bridgeAbort = null;
   let hobConnected = false;
   let hobLastError = "";
-  let weixinPolling = false;
-  let weixinLastError = "";
-  let sessionPausedUntil = 0;
+  const accountRuntimeStatus = new Map();
+  const accountControllers = new Map();
 
-  // 进行中的扫码登录状态
+  // 进行中的扫码登录状态与一次性配对码
   let activeQr = null;
-  const qrSessions = new Map();
+  let pairingCodeState = null;
 
   function persistBridgeState() {
     store.saveBridgeState({
@@ -181,9 +197,29 @@ export function createWeixinBridge({
       pushedApprovalIds: [...pushedApprovalIds],
       pushedJobStates: Object.fromEntries(pushedJobStates),
       lastActiveUserId,
-      activeAssistantId,
+      lastActiveAccountId,
+      activeAssistantByAccount,
       watchedAssistantIds: [...watchedAssistants],
+      pairedUsersByAccount,
     });
+  }
+
+  function reloadAccounts() {
+    accounts = store.loadAccounts();
+    return accounts;
+  }
+
+  function findAccount(accountId) {
+    return accounts.find((a) => a.accountId === accountId);
+  }
+
+  function primaryAccount() {
+    return (lastActiveAccountId && findAccount(lastActiveAccountId)) || accounts[0] || null;
+  }
+
+  function activeAssistantForAccount(account) {
+    if (!account) return defaultAssistantId;
+    return activeAssistantByAccount[account.accountId] || account.defaultAssistantId || defaultAssistantId;
   }
 
   function assistantDisplayName(assistantId) {
@@ -195,11 +231,97 @@ export function createWeixinBridge({
   }
 
   function shouldShowAssistantPrefix(assistantId) {
-    return syncAllAssistants || watchedAssistants.size > 1 || assistantId !== defaultAssistantId;
+    return syncAllAssistants || watchedAssistants.size > 1 || accounts.length > 1 || assistantId !== defaultAssistantId;
   }
 
   function approvalCardLabel(assistantId) {
     return shouldShowAssistantPrefix(assistantId) ? assistantDisplayName(assistantId) : "Hob";
+  }
+
+  function rememberSentItem(id) {
+    if (!id) return;
+    sentItemIds.add(id);
+    if (sentItemIds.size > 600) {
+      const oldest = sentItemIds.values().next().value;
+      sentItemIds.delete(oldest);
+    }
+    persistBridgeState();
+  }
+
+  function generatePairingCode() {
+    const code = randomBytes(3).toString("hex").toUpperCase();
+    pairingCodeState = {
+      code,
+      expiresAtMs: Date.now() + 10 * 60_000,
+    };
+    return {
+      code,
+      expiresAt: new Date(pairingCodeState.expiresAtMs).toISOString(),
+    };
+  }
+
+  function getActivePairingCode() {
+    if (pairingCodeState && Date.now() < pairingCodeState.expiresAtMs) {
+      return {
+        code: pairingCodeState.code,
+        expiresAt: new Date(pairingCodeState.expiresAtMs).toISOString(),
+      };
+    }
+    return null;
+  }
+
+  // 若手动填了 BOT_TOKEN 但没有任何白名单/绑定用户，自动生成一个初始配对码并打印到日志
+  if (accounts.some((a) => !a.boundUserId) && configuredAllowIds.length === 0) {
+    const p = generatePairingCode();
+    log(`检测到存在未绑定用户的微信账号，请在微信发送 /pair ${p.code} 完成配对（10 分钟内有效）`);
+  }
+
+  function isUserAllowed(account, userId) {
+    if (!userId) return false;
+    if (configuredAllowIds.length > 0) {
+      if (configuredAllowIds.includes(userId)) return true;
+      if (dmPolicy === "allowlist") return false;
+    }
+    if (account.boundUserId && account.boundUserId === userId) return true;
+    const paired = pairedUsersByAccount[account.accountId] || [];
+    if (paired.includes(userId)) return true;
+    return false;
+  }
+
+  function resolveRecipientForAccount(account) {
+    if (!account) return "";
+    const tokens = account.contextTokens || {};
+    if (configuredPushTarget && tokens[configuredPushTarget]) return configuredPushTarget;
+    if (account.accountId === lastActiveAccountId && lastActiveUserId && tokens[lastActiveUserId]) return lastActiveUserId;
+    if (account.boundUserId && tokens[account.boundUserId]) return account.boundUserId;
+    const paired = pairedUsersByAccount[account.accountId] || [];
+    for (const uid of paired) {
+      if (tokens[uid]) return uid;
+    }
+    if (configuredPushTarget) return configuredPushTarget;
+    if (account.boundUserId) return account.boundUserId;
+    return Object.keys(tokens)[0] || configuredAllowIds[0] || "";
+  }
+
+  function resolveAccountsForAssistant(assistantId) {
+    const direct = accounts.filter((acc) => activeAssistantForAccount(acc) === assistantId);
+    if (direct.length > 0) return direct;
+    const primary = primaryAccount();
+    return primary ? [primary] : [];
+  }
+
+  function getContextToken(account, userId) {
+    return account?.contextTokens?.[userId];
+  }
+
+  function saveAccountContextToken(accountId, userId, contextToken) {
+    if (!userId || !contextToken) return;
+    const updated = store.upsertAccount({
+      accountId,
+      contextTokens: { [userId]: contextToken },
+    });
+    reloadAccounts();
+    return updated;
   }
 
   async function refreshAssistantsList() {
@@ -229,65 +351,33 @@ export function createWeixinBridge({
     }
   }
 
-  function rememberSentItem(id) {
-    if (!id) return;
-    sentItemIds.add(id);
-    if (sentItemIds.size > 600) {
-      const oldest = sentItemIds.values().next().value;
-      sentItemIds.delete(oldest);
-    }
-    persistBridgeState();
-  }
-
-  function currentApiBaseUrl() {
-    return (credentials?.baseUrl || defaultBaseUrl).trim();
-  }
-
-  function currentBotToken() {
-    return credentials?.botToken?.trim() || "";
-  }
-
-  function isUserAllowed(userId) {
-    if (!userId) return false;
-    if (configuredAllowIds.length > 0) return configuredAllowIds.includes(userId);
-    if (credentials?.boundUserId) return credentials.boundUserId === userId;
-    return true;
-  }
-
-  function resolvePushRecipient() {
-    if (configuredPushTarget && store.getContextToken(configuredPushTarget)) return configuredPushTarget;
-    if (lastActiveUserId && store.getContextToken(lastActiveUserId)) return lastActiveUserId;
-    if (credentials?.boundUserId && store.getContextToken(credentials.boundUserId)) return credentials.boundUserId;
-    if (configuredPushTarget) return configuredPushTarget;
-    if (lastActiveUserId) return lastActiveUserId;
-    if (credentials?.boundUserId) return credentials.boundUserId;
-    return configuredAllowIds[0] || "";
-  }
-
-  async function sendTextToWeixin(userId, text) {
-    const token = currentBotToken();
-    if (!token) throw new Error("微信 ClawBot 尚未登录");
+  async function sendTextToAccount(account, userId, text, { recordQuote = true } = {}) {
+    if (!account?.botToken) throw new Error("微信 ClawBot 尚未登录");
     if (!userId) throw new Error("尚未确定接收消息的微信用户，请先从微信给 ClawBot 发一条消息");
-    const contextToken = store.getContextToken(userId);
+    const contextToken = getContextToken(account, userId);
+    const baseUrl = (account.baseUrl || defaultBaseUrl).trim();
     const chunks = splitWeixinText(text);
-    for (const chunk of chunks) {
-      await ilink.sendText({
-        baseUrl: currentApiBaseUrl(),
-        token,
+    for (let i = 0; i < chunks.length; i++) {
+      if (i > 0 && chunkDelayMs > 0) await sleep(chunkDelayMs, bridgeAbort?.signal);
+      const resp = await ilink.sendText({
+        baseUrl,
+        token: account.botToken,
         toUserId: userId,
-        text: chunk,
+        text: chunks[i],
         contextToken,
       });
+      if (recordQuote && resp?.message_id) {
+        store.saveQuoteEntry(resp.message_id, chunks[i]);
+      }
     }
     return { chunks: chunks.length };
   }
 
-  async function sendMediaBufferToWeixin(userId, buffer, filename, caption = "") {
-    const token = currentBotToken();
-    if (!token) throw new Error("微信 ClawBot 尚未登录");
+  async function sendMediaBufferToAccount(account, userId, buffer, filename, caption = "") {
+    if (!account?.botToken) throw new Error("微信 ClawBot 尚未登录");
     if (!userId) throw new Error("尚未确定接收文件的微信用户");
-    const contextToken = store.getContextToken(userId);
-    const baseUrl = currentApiBaseUrl();
+    const contextToken = getContextToken(account, userId);
+    const baseUrl = (account.baseUrl || defaultBaseUrl).trim();
     const ext = extname(filename || "").toLowerCase();
     const isImage = IMAGE_EXTS.has(ext);
     const isVideo = VIDEO_EXTS.has(ext);
@@ -299,13 +389,13 @@ export function createWeixinBridge({
       mediaType,
       baseUrl,
       cdnBaseUrl,
-      token,
+      token: account.botToken,
     });
 
     if (caption?.trim()) {
       await ilink.sendText({
         baseUrl,
-        token,
+        token: account.botToken,
         toUserId: userId,
         text: caption.trim(),
         contextToken,
@@ -331,48 +421,89 @@ export function createWeixinBridge({
             },
           };
 
-    await ilink.sendMessage({
+    const resp = await ilink.sendMessage({
       baseUrl,
-      token,
+      token: account.botToken,
       toUserId: userId,
       contextToken,
       items: [item],
     });
-  }
-
-  async function maybeSendTyping(userId, status) {
-    if (!sendTypingEnabled || !userId || !currentBotToken()) return;
-    if (status === TypingStatus.TYPING && Date.now() - lastTypingSentAt < 12_000) return;
-    try {
-      let ticket = typingTicketCache.get(userId);
-      if (!ticket) {
-        const cfg = await ilink.getConfig({
-          baseUrl: currentApiBaseUrl(),
-          token: currentBotToken(),
-          ilinkUserId: userId,
-          contextToken: store.getContextToken(userId),
-        });
-        ticket = cfg?.typing_ticket || "";
-        if (ticket) typingTicketCache.set(userId, ticket);
-      }
-      if (!ticket) return;
-      await ilink.sendTyping({
-        baseUrl: currentApiBaseUrl(),
-        token: currentBotToken(),
-        ilinkUserId: userId,
-        typingTicket: ticket,
-        status,
-      });
-      if (status === TypingStatus.TYPING) lastTypingSentAt = Date.now();
-    } catch {
-      /* typing 状态不影响主消息 */
+    if (resp?.message_id) {
+      store.saveQuoteEntry(resp.message_id, `[${isImage ? "图片" : isVideo ? "视频" : "文件"} ${basename(filename || "file")}]`);
     }
   }
 
-  async function handleInboundWeixinMessage(msg) {
+  async function sendExternalImageUrlToAccount(account, userId, imageUrl) {
+    const res = await fetchImpl(imageUrl, { signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    if (contentType && !contentType.startsWith("image/")) {
+      throw new Error(`非图片类型：${contentType}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (!buf.length || buf.length > MAX_REMOTE_IMAGE_BYTES) {
+      throw new Error(`图片大小超出限制（${buf.length} bytes）`);
+    }
+    const ext = contentType.includes("png") ? ".png"
+      : contentType.includes("webp") ? ".webp"
+        : contentType.includes("gif") ? ".gif"
+          : ".jpg";
+    await sendMediaBufferToAccount(account, userId, buf, `remote-image${ext}`);
+  }
+
+  async function maybeSendTyping(account, userId, status) {
+    if (!sendTypingEnabled || !account?.botToken || !userId) return;
+    const cacheKey = `${account.accountId}:${userId}`;
+    if (status === TypingStatus.TYPING) {
+      const prevAt = lastTypingSentAt.get(cacheKey) || 0;
+      if (Date.now() - prevAt < 12_000) return;
+    }
+    try {
+      const baseUrl = (account.baseUrl || defaultBaseUrl).trim();
+      let cached = typingTicketCache.get(cacheKey);
+      if (!cached || Date.now() >= cached.expiresAt) {
+        const cfg = await ilink.getConfig({
+          baseUrl,
+          token: account.botToken,
+          ilinkUserId: userId,
+          contextToken: getContextToken(account, userId),
+        });
+        if (cfg?.typing_ticket) {
+          cached = { ticket: cfg.typing_ticket, expiresAt: Date.now() + TYPING_TICKET_TTL_MS };
+          typingTicketCache.set(cacheKey, cached);
+        }
+      }
+      if (!cached?.ticket) return;
+      await ilink.sendTyping({
+        baseUrl,
+        token: account.botToken,
+        ilinkUserId: userId,
+        typingTicket: cached.ticket,
+        status,
+      });
+      if (status === TypingStatus.TYPING) lastTypingSentAt.set(cacheKey, Date.now());
+    } catch {
+      typingTicketCache.delete(cacheKey);
+    }
+  }
+
+  function resolveRefQuoteText(refMsg) {
+    if (!refMsg || typeof refMsg !== "object") return "";
+    if (typeof refMsg.title === "string" && refMsg.title.trim()) return refMsg.title.trim();
+    if (typeof refMsg.message_item?.text_item?.text === "string" && refMsg.message_item.text_item.text.trim()) {
+      return refMsg.message_item.text_item.text.trim();
+    }
+    if (refMsg.svr_id) {
+      const cached = store.getQuoteEntry(String(refMsg.svr_id));
+      if (cached) return cached;
+    }
+    return "";
+  }
+
+  async function handleInboundWeixinMessage(account, msg) {
     if (!msg || (msg.message_type !== undefined && msg.message_type !== MessageType.USER)) return;
-    const dedupeKey = msg.message_id || msg.client_id;
-    if (dedupeKey) {
+    const dedupeKey = `${account.accountId}:${msg.message_id || msg.client_id || ""}`;
+    if (msg.message_id || msg.client_id) {
       if (seenInboundMsgIds.has(dedupeKey)) return;
       seenInboundMsgIds.add(dedupeKey);
       if (seenInboundMsgIds.size > 1000) {
@@ -383,37 +514,59 @@ export function createWeixinBridge({
     const fromUserId = msg.from_user_id || "";
     if (!fromUserId) return;
 
-    if (!isUserAllowed(fromUserId)) {
-      log(`拦截未授权微信用户消息: ${fromUserId}`);
+    const baseUrl = (account.baseUrl || defaultBaseUrl).trim();
+    if (msg.context_token) {
+      account = saveAccountContextToken(account.accountId, fromUserId, msg.context_token) || account;
+    }
+
+    // 处理未授权用户的 /pair <配对码> 配对请求
+    if (!isUserAllowed(account, fromUserId)) {
+      const firstText = (msg.item_list || [])
+        .find((i) => i.type === MessageItemType.TEXT)?.text_item?.text?.trim() || "";
+      const pairMatch = /^\/pair\s+([A-Za-z0-9]+)$/i.exec(firstText);
+      const activePair = getActivePairingCode();
+      if (pairMatch && activePair && pairMatch[1].toUpperCase() === activePair.code) {
+        pairingCodeState = null;
+        const list = pairedUsersByAccount[account.accountId] || [];
+        if (!list.includes(fromUserId)) list.push(fromUserId);
+        pairedUsersByAccount[account.accountId] = list;
+        if (!account.boundUserId) {
+          account = store.upsertAccount({ accountId: account.accountId, boundUserId: fromUserId });
+          reloadAccounts();
+        }
+        persistBridgeState();
+        await sendTextToAccount(account, fromUserId, "✅ 配对成功！现在可以直接在这里给 Hob 助手发消息了。");
+        return;
+      }
+
+      log(`拦截未授权微信用户消息: account=${account.accountId} user=${fromUserId}`);
       if (msg.context_token) {
+        const denyMsg = dmPolicy === "pairing" || !account.boundUserId
+          ? "当前尚未授权你的微信号。请在 Hob 中查看配对码后发送：/pair <6位配对码>"
+          : "当前 Hob 仅对已绑定的微信账号开放访问。";
         await ilink.sendText({
-          baseUrl: currentApiBaseUrl(),
-          token: currentBotToken(),
+          baseUrl,
+          token: account.botToken,
           toUserId: fromUserId,
-          text: "当前 Hob 仅对已绑定的微信账号开放访问。",
+          text: denyMsg,
           contextToken: msg.context_token,
         }).catch(() => {});
       }
       return;
     }
 
-    if (msg.context_token) store.saveContextToken(fromUserId, msg.context_token);
     lastActiveUserId = fromUserId;
+    lastActiveAccountId = account.accountId;
     persistBridgeState();
-
-    // 若之前没有绑定主用户，则记录首个授权用户
-    if (credentials && !credentials.boundUserId) {
-      credentials = { ...credentials, boundUserId: fromUserId };
-      store.saveCredentials(credentials);
-    }
 
     const textParts = [];
     const pendingMediaItems = [];
     for (const item of msg.item_list || []) {
       if (item.type === MessageItemType.TEXT && item.text_item?.text) {
         let line = item.text_item.text;
-        if (item.ref_msg?.title) {
-          line = `[引用：${item.ref_msg.title}]\n${line}`;
+        const quoted = resolveRefQuoteText(item.ref_msg);
+        if (quoted) {
+          line = `[引用：${quoted}]\n${line}`;
         }
         textParts.push(line);
         continue;
@@ -430,21 +583,27 @@ export function createWeixinBridge({
     }
 
     const rawText = textParts.join("\n").trim();
+    if (msg.message_id && rawText) {
+      store.saveQuoteEntry(msg.message_id, rawText);
+    }
     if (!rawText && pendingMediaItems.length === 0) return;
 
-    // 多助手管理指令（无附件时生效）
+    const currentAssistant = activeAssistantForAccount(account);
+
+    // 多助手与会话管理指令（无附件时生效）
     if (pendingMediaItems.length === 0) {
       if (/^\/help\b/i.test(rawText)) {
-        await sendTextToWeixin(fromUserId, [
+        await sendTextToAccount(account, fromUserId, [
           "【Hob 微信助手指令】",
+          `- 当前机器人默认助手：${assistantDisplayName(currentAssistant)} (${currentAssistant})`,
           "- 直接发送文字、图片或文件即可对话当前默认助手",
           "- /assistants（或 /list）：查看所有助手及当前状态",
-          "- /use <助手名或id>：切换默认对话的助手",
+          "- /use <助手名或id>：切换当前微信机器人默认助手",
           "- @助手名 <内容>：单条消息定向发给指定助手（支持带图片/文件）",
           "- /watch <助手> / /unwatch <助手>：开启或取消某个助手的消息推送",
           "- 遇到待确认审批时，直接回复 A / B / C 或 同意 / 拒绝（多条待批可用 #<id> A）",
           "- /stop [助手]：停止当前（或指定）助手回合",
-          "- /status：查看连接、默认助手与待确认审批状态",
+          "- /status：查看连接、绑定的多账号与待确认审批状态",
         ].join("\n"));
         return;
       }
@@ -452,26 +611,26 @@ export function createWeixinBridge({
       if (/^\/(?:assistants|list)\b/i.test(rawText)) {
         const list = await refreshAssistantsList().catch(() => [...assistantsCache.values()]);
         if (!list.length) {
-          await sendTextToWeixin(fromUserId, "未获取到助手列表，请确认 Hob 已连接。");
+          await sendTextToAccount(account, fromUserId, "未获取到助手列表，请确认 Hob 已连接。");
           return;
         }
         const visible = list.filter((a) => !a.hidden);
         const hidden = list.filter((a) => a.hidden);
         const formatRow = (a) => {
           const marks = [
-            a.id === activeAssistantId ? "当前默认" : null,
+            a.id === currentAssistant ? "当前默认" : null,
             isAssistantWatched(a.id) ? "同步中" : null,
           ].filter(Boolean);
           return `- ${a.name} (${a.id})${a.duty ? ` · ${a.duty}` : ""}${marks.length ? ` [${marks.join(" / ")}]` : ""}`;
         };
         const lines = [
-          `【Hob 助手列表】（当前默认：${assistantDisplayName(activeAssistantId)}）`,
+          `【Hob 助手列表】（当前默认：${assistantDisplayName(currentAssistant)}）`,
           ...visible.map(formatRow),
           ...(hidden.length ? ["", "收起的助手：", ...hidden.map(formatRow)] : []),
           "",
           "发送「/use 助手名」切换默认助手，或「@助手名 内容」单次点名。",
         ];
-        await sendTextToWeixin(fromUserId, lines.join("\n"));
+        await sendTextToAccount(account, fromUserId, lines.join("\n"));
         return;
       }
 
@@ -483,14 +642,14 @@ export function createWeixinBridge({
           const hint = resolved.matches.length > 1
             ? `匹配到多个助手：${resolved.matches.map((a) => `${a.name}(${a.id})`).join("、")}，请指定更精确的名字或 ID。`
             : `未找到助手「${useMatch[1].trim()}」，发送 /assistants 查看全部可用助手。`;
-          await sendTextToWeixin(fromUserId, `⚠️ ${hint}`);
+          await sendTextToAccount(account, fromUserId, `⚠️ ${hint}`);
           return;
         }
-        activeAssistantId = resolved.assistant.id;
-        watchedAssistants.add(activeAssistantId);
+        activeAssistantByAccount[account.accountId] = resolved.assistant.id;
+        watchedAssistants.add(resolved.assistant.id);
         persistBridgeState();
-        await ensureSeededAssistant(activeAssistantId);
-        await sendTextToWeixin(fromUserId, `✅ 默认对话助手已切换为：${resolved.assistant.name}（${resolved.assistant.id}）`);
+        await ensureSeededAssistant(resolved.assistant.id);
+        await sendTextToAccount(account, fromUserId, `✅ 默认对话助手已切换为：${resolved.assistant.name}（${resolved.assistant.id}）`);
         return;
       }
 
@@ -500,45 +659,45 @@ export function createWeixinBridge({
         const list = await refreshAssistantsList().catch(() => [...assistantsCache.values()]);
         const resolved = resolveAssistantMatch(watchMatch[2], list);
         if (!resolved.ok) {
-          await sendTextToWeixin(fromUserId, `⚠️ 未能唯一匹配助手「${watchMatch[2].trim()}」，发送 /assistants 查看列表。`);
+          await sendTextToAccount(account, fromUserId, `⚠️ 未能唯一匹配助手「${watchMatch[2].trim()}」，发送 /assistants 查看列表。`);
           return;
         }
         if (isWatch) {
           watchedAssistants.add(resolved.assistant.id);
           await ensureSeededAssistant(resolved.assistant.id);
           persistBridgeState();
-          await sendTextToWeixin(fromUserId, `🔔 已开启「${resolved.assistant.name}」的微信消息同步。`);
+          await sendTextToAccount(account, fromUserId, `🔔 已开启「${resolved.assistant.name}」的微信消息同步。`);
         } else {
           watchedAssistants.delete(resolved.assistant.id);
           persistBridgeState();
-          await sendTextToWeixin(fromUserId, `🔕 已关闭「${resolved.assistant.name}」的微信消息同步。`);
+          await sendTextToAccount(account, fromUserId, `🔕 已关闭「${resolved.assistant.name}」的微信消息同步。`);
         }
         return;
       }
 
       const stopMatch = /^\/stop(?:\s+(.+))?$/i.exec(rawText);
       if (stopMatch) {
-        let stopTarget = activeAssistantId;
+        let stopTarget = currentAssistant;
         if (stopMatch[1]?.trim()) {
           const list = await refreshAssistantsList().catch(() => [...assistantsCache.values()]);
           const resolved = resolveAssistantMatch(stopMatch[1], list);
           if (!resolved.ok) {
-            await sendTextToWeixin(fromUserId, `⚠️ 未找到要停止的助手「${stopMatch[1].trim()}」。`);
+            await sendTextToAccount(account, fromUserId, `⚠️ 未找到要停止的助手「${stopMatch[1].trim()}」。`);
             return;
           }
           stopTarget = resolved.assistant.id;
         }
         await hob.stopAssistant(stopTarget);
-        await sendTextToWeixin(fromUserId, `⏹️ 已向「${assistantDisplayName(stopTarget)}」发送停止指令。`);
+        await sendTextToAccount(account, fromUserId, `⏹️ 已向「${assistantDisplayName(stopTarget)}」发送停止指令。`);
         return;
       }
 
       if (/^\/status\b/i.test(rawText)) {
         const pendingList = [...pendingApprovals.values()];
-        await sendTextToWeixin(fromUserId, [
+        await sendTextToAccount(account, fromUserId, [
           `Hob 连接：${hobConnected ? "已连接" : `未连接（${hobLastError || "连接中"}）`}`,
-          `微信轮询：${weixinPolling ? "运行中" : "未启动"}`,
-          `当前默认助手：${assistantDisplayName(activeAssistantId)} (${activeAssistantId})`,
+          `已绑定微信账号：${accounts.length} 个`,
+          ...accounts.map((a) => `- ${a.accountId} -> 默认助手 ${assistantDisplayName(activeAssistantForAccount(a))} (${activeAssistantForAccount(a)})`),
           `同步模式：${syncAllAssistants ? "全部助手" : [...watchedAssistants].map((id) => `${assistantDisplayName(id)}(${id})`).join("、")}`,
           `待确认审批：${pendingList.length} 条`,
           ...pendingList.map((ap) => `- #${ap.id} [${assistantDisplayName(ap.assistantId)}] ${ap.title}`),
@@ -546,11 +705,10 @@ export function createWeixinBridge({
         return;
       }
 
-      // 检查是否是在回答 Hob 的审批确认卡
       const approvalParsed = parseWeixinApprovalReply(rawText, [...pendingApprovals.values()]);
       if (approvalParsed) {
         if (approvalParsed.error) {
-          await sendTextToWeixin(fromUserId, `⚠️ ${approvalParsed.error}`);
+          await sendTextToAccount(account, fromUserId, `⚠️ ${approvalParsed.error}`);
           return;
         }
         try {
@@ -559,29 +717,29 @@ export function createWeixinBridge({
           const chosenLabel = approvalParsed.body.key
             ? `${approvalParsed.body.key}. ${approvalParsed.approval.options?.find((o) => o.key === approvalParsed.body.key)?.label || ""}`
             : approvalParsed.body.text || "已提交多题回答";
-          await sendTextToWeixin(fromUserId, `✅ 已确认「${approvalParsed.approval.title}」：${chosenLabel}`);
+          await sendTextToAccount(account, fromUserId, `✅ 已确认「${approvalParsed.approval.title}」：${chosenLabel}`);
         } catch (error) {
-          await sendTextToWeixin(fromUserId, `❌ 提交审批失败：${error instanceof Error ? error.message : String(error)}`);
+          await sendTextToAccount(account, fromUserId, `❌ 提交审批失败：${error instanceof Error ? error.message : String(error)}`);
         }
         return;
       }
     }
 
-    // 检查是否通过 "@助手名 内容" 单条点名其他助手
-    let sendTargetId = activeAssistantId;
+    // 解析 "@助手名 内容"
+    let sendTargetId = currentAssistant;
     let finalText = rawText;
     if (rawText.startsWith("@")) {
       if (assistantsCache.size === 0) await refreshAssistantsList().catch(() => []);
       const mention = parseAssistantMention(rawText, [...assistantsCache.values()]);
       if (mention?.ambiguous) {
-        await sendTextToWeixin(fromUserId, `⚠️ @${mention.query} 匹配到多个助手：${mention.ambiguous.map((a) => `${a.name}(${a.id})`).join("、")}，请写全名或 ID。`);
+        await sendTextToAccount(account, fromUserId, `⚠️ @${mention.query} 匹配到多个助手：${mention.ambiguous.map((a) => `${a.name}(${a.id})`).join("、")}，请写全名或 ID。`);
         return;
       }
       if (mention?.assistant) {
         sendTargetId = mention.assistant.id;
         finalText = mention.body;
         if (!finalText && pendingMediaItems.length === 0) {
-          await sendTextToWeixin(fromUserId, `请在 @${mention.assistant.name} 后输入要发送的内容。`);
+          await sendTextToAccount(account, fromUserId, `请在 @${mention.assistant.name} 后输入要发送的内容。`);
           return;
         }
       }
@@ -614,17 +772,27 @@ export function createWeixinBridge({
     const combinedText = [finalText, ...failedNotes].filter(Boolean).join("\n").trim();
     if (!combinedText && uploadedPaths.length === 0) return;
 
-    // 转发给目标 Hob 助手
     try {
-      void maybeSendTyping(fromUserId, TypingStatus.TYPING);
+      void maybeSendTyping(account, fromUserId, TypingStatus.TYPING);
       const sent = await hob.sendAssistantMessage(sendTargetId, {
         text: combinedText,
         ...(uploadedPaths.length ? { files: uploadedPaths } : {}),
       });
       if (sent?.item?.id) rememberSentItem(sent.item.id);
     } catch (error) {
-      await maybeSendTyping(fromUserId, TypingStatus.CANCEL);
-      await sendTextToWeixin(fromUserId, `❌ 发送给「${assistantDisplayName(sendTargetId)}」失败：${error instanceof Error ? error.message : String(error)}`);
+      await maybeSendTyping(account, fromUserId, TypingStatus.CANCEL);
+      await sendTextToAccount(account, fromUserId, `❌ 发送给「${assistantDisplayName(sendTargetId)}」失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async function broadcastToAssistantAccounts(assistantId, handler) {
+    const targets = resolveAccountsForAssistant(assistantId);
+    for (const account of targets) {
+      const recipient = resolveRecipientForAccount(account);
+      if (!recipient) continue;
+      await handler(account, recipient).catch((error) => {
+        log(`推送到微信账号 ${account.accountId} 失败: ${error instanceof Error ? error.message : String(error)}`);
+      });
     }
   }
 
@@ -639,15 +807,18 @@ export function createWeixinBridge({
     if (event.type === "assistant_removed" && event.id) {
       assistantsCache.delete(event.id);
       watchedAssistants.delete(event.id);
-      if (activeAssistantId === event.id) activeAssistantId = defaultAssistantId;
+      for (const [accId, aid] of Object.entries(activeAssistantByAccount)) {
+        if (aid === event.id) delete activeAssistantByAccount[accId];
+      }
       persistBridgeState();
       return;
     }
 
     if (event.type === "router-activity" && isAssistantWatched(event.assistantId) && !event.topicId) {
-      const recipient = resolvePushRecipient();
-      if (event.activity && recipient) {
-        void maybeSendTyping(recipient, TypingStatus.TYPING);
+      if (event.activity) {
+        await broadcastToAssistantAccounts(event.assistantId, (acc, recipient) => (
+          maybeSendTyping(acc, recipient, TypingStatus.TYPING)
+        ));
       }
       return;
     }
@@ -664,12 +835,10 @@ export function createWeixinBridge({
       pushedApprovalIds.add(approval.id);
       persistBridgeState();
 
-      const recipient = resolvePushRecipient();
-      if (recipient && currentBotToken()) {
-        await sendTextToWeixin(recipient, formatApprovalMessage(approval, approvalCardLabel(approval.assistantId))).catch((error) => {
-          log(`推送审批消息到微信失败: ${error instanceof Error ? error.message : String(error)}`);
-        });
-      }
+      await broadcastToAssistantAccounts(approval.assistantId, async (acc, recipient) => {
+        await maybeSendTyping(acc, recipient, TypingStatus.CANCEL);
+        await sendTextToAccount(acc, recipient, formatApprovalMessage(approval, approvalCardLabel(approval.assistantId)));
+      });
       return;
     }
 
@@ -683,19 +852,17 @@ export function createWeixinBridge({
       if (job.status === "running" && prevStatus === undefined) {
         pushedJobStates.set(job.id, "running");
         persistBridgeState();
-        const recipient = resolvePushRecipient();
-        if (recipient && currentBotToken()) {
-          await sendTextToWeixin(recipient, formatJobMessage(job, "running", prefix)).catch(() => {});
-        }
+        await broadcastToAssistantAccounts(job.assistantId, (acc, recipient) => (
+          sendTextToAccount(acc, recipient, formatJobMessage(job, "running", prefix))
+        ));
         return;
       }
       if (["done", "stuck", "failed", "stopped"].includes(job.status)) {
         pushedJobStates.set(job.id, job.status);
         persistBridgeState();
-        const recipient = resolvePushRecipient();
-        if (recipient && currentBotToken()) {
-          await sendTextToWeixin(recipient, formatJobMessage(job, "ended", prefix)).catch(() => {});
-        }
+        await broadcastToAssistantAccounts(job.assistantId, (acc, recipient) => (
+          sendTextToAccount(acc, recipient, formatJobMessage(job, "ended", prefix))
+        ));
       }
       return;
     }
@@ -704,20 +871,33 @@ export function createWeixinBridge({
       const item = event.item;
       if (sentItemIds.has(item.id)) return;
 
-      const recipient = resolvePushRecipient();
-      if (!recipient || !currentBotToken()) return;
-
       const prefix = shouldShowAssistantPrefix(event.assistantId) ? `【${assistantDisplayName(event.assistantId)}】\n` : "";
       const mediaCaption = shouldShowAssistantPrefix(event.assistantId) ? `【${assistantDisplayName(event.assistantId)}】` : "";
 
       if (item.kind === "assistant") {
         if (item.streaming) return;
-        const clean = formatWeixinMarkdown(item.text || "");
-        if (!clean) return;
+        const { text: withoutImages, imageUrls } = extractMarkdownImages(item.text || "");
+        const clean = formatWeixinMarkdown(withoutImages);
+        if (!clean && imageUrls.length === 0) return;
         rememberSentItem(item.id);
-        await maybeSendTyping(recipient, TypingStatus.CANCEL);
-        await sendTextToWeixin(recipient, `${prefix}${clean}`).catch((error) => {
-          log(`回传助手消息到微信失败: ${error instanceof Error ? error.message : String(error)}`);
+        await broadcastToAssistantAccounts(event.assistantId, async (acc, recipient) => {
+          await maybeSendTyping(acc, recipient, TypingStatus.CANCEL);
+          const fallbackUrls = [];
+          for (const imgUrl of imageUrls) {
+            try {
+              await sendExternalImageUrlToAccount(acc, recipient, imgUrl);
+            } catch (error) {
+              log(`外链图片转微信原生图片失败 (${imgUrl}): ${error instanceof Error ? error.message : String(error)}`);
+              fallbackUrls.push(imgUrl);
+            }
+          }
+          const finalBody = [
+            clean,
+            ...fallbackUrls.map((u) => `图片链接：${u}`),
+          ].filter(Boolean).join("\n\n");
+          if (finalBody) {
+            await sendTextToAccount(acc, recipient, `${prefix}${finalBody}`);
+          }
         });
         return;
       }
@@ -726,7 +906,9 @@ export function createWeixinBridge({
         rememberSentItem(item.id);
         try {
           const { buffer } = await hob.downloadFile(item.path);
-          await sendMediaBufferToWeixin(recipient, buffer, basename(item.path), mediaCaption);
+          await broadcastToAssistantAccounts(event.assistantId, (acc, recipient) => (
+            sendMediaBufferToAccount(acc, recipient, buffer, basename(item.path), mediaCaption)
+          ));
         } catch (error) {
           log(`转发 Hob 图片到微信失败: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -737,23 +919,25 @@ export function createWeixinBridge({
         rememberSentItem(item.id);
         try {
           const { buffer } = await hob.downloadFile(item.path);
-          await sendMediaBufferToWeixin(recipient, buffer, item.name || basename(item.path), mediaCaption);
+          await broadcastToAssistantAccounts(event.assistantId, (acc, recipient) => (
+            sendMediaBufferToAccount(acc, recipient, buffer, item.name || basename(item.path), mediaCaption)
+          ));
         } catch (error) {
           log(`转发 Hob 文件到微信失败: ${error instanceof Error ? error.message : String(error)}`);
         }
         return;
       }
 
-      if (item.kind === "note") {
-        if (item.files?.length) {
-          rememberSentItem(item.id);
-          for (const filePath of item.files) {
-            try {
-              const { buffer } = await hob.downloadFile(filePath);
-              await sendMediaBufferToWeixin(recipient, buffer, basename(filePath), mediaCaption);
-            } catch {
-              /* ignore single attachment failure */
-            }
+      if (item.kind === "note" && item.files?.length) {
+        rememberSentItem(item.id);
+        for (const filePath of item.files) {
+          try {
+            const { buffer } = await hob.downloadFile(filePath);
+            await broadcastToAssistantAccounts(event.assistantId, (acc, recipient) => (
+              sendMediaBufferToAccount(acc, recipient, buffer, basename(filePath), mediaCaption)
+            ));
+          } catch {
+            /* ignore single attachment failure */
           }
         }
       }
@@ -781,29 +965,27 @@ export function createWeixinBridge({
     }
   }
 
-  async function runWeixinLoop(signal) {
-    weixinPolling = true;
-    let getUpdatesBuf = store.loadSyncBuf();
+  async function runAccountLoop(accountId, signal) {
+    const status = { polling: true, lastError: "", pausedUntil: 0 };
+    accountRuntimeStatus.set(accountId, status);
     let timeoutMs = 35_000;
     let consecutiveFailures = 0;
     let startedNotified = false;
 
     while (!signal.aborted) {
-      const token = currentBotToken();
-      if (!token) {
-        await sleep(1500, signal);
-        continue;
-      }
+      const account = findAccount(accountId);
+      if (!account?.botToken) break;
+      const baseUrl = (account.baseUrl || defaultBaseUrl).trim();
       if (!startedNotified) {
         startedNotified = true;
-        await ilink.notifyStart({ baseUrl: currentApiBaseUrl(), token }).catch(() => {});
+        await ilink.notifyStart({ baseUrl, token: account.botToken }).catch(() => {});
       }
 
       try {
         const resp = await ilink.getUpdates({
-          baseUrl: currentApiBaseUrl(),
-          token,
-          getUpdatesBuf,
+          baseUrl,
+          token: account.botToken,
+          getUpdatesBuf: account.syncBuf || "",
           timeoutMs,
           abortSignal: signal,
         });
@@ -813,37 +995,60 @@ export function createWeixinBridge({
         const isApiError = (resp.ret !== undefined && resp.ret !== 0) || (resp.errcode !== undefined && resp.errcode !== 0);
         if (isApiError) {
           if (resp.errcode === STALE_TOKEN_ERRCODE || resp.ret === STALE_TOKEN_ERRCODE) {
-            weixinLastError = "微信登录凭据已过期（-14），请重新扫码登录";
-            sessionPausedUntil = Date.now() + 60 * 60_000;
+            status.lastError = "微信登录凭据已过期（-14），请重新扫码登录";
+            status.pausedUntil = Date.now() + 60 * 60_000;
             await sleep(60_000, signal);
             continue;
           }
           consecutiveFailures += 1;
-          weixinLastError = `getUpdates 错误 ret=${resp.ret} errcode=${resp.errcode} ${resp.errmsg || ""}`.trim();
+          status.lastError = `getUpdates 错误 ret=${resp.ret} errcode=${resp.errcode} ${resp.errmsg || ""}`.trim();
           await sleep(consecutiveFailures >= 3 ? 30_000 : 2_000, signal);
           if (consecutiveFailures >= 3) consecutiveFailures = 0;
           continue;
         }
 
         consecutiveFailures = 0;
-        weixinLastError = "";
-        sessionPausedUntil = 0;
+        status.lastError = "";
+        status.pausedUntil = 0;
         if (resp.get_updates_buf) {
-          getUpdatesBuf = resp.get_updates_buf;
-          store.saveSyncBuf(getUpdatesBuf);
+          store.upsertAccount({ accountId, syncBuf: resp.get_updates_buf });
+          reloadAccounts();
         }
         for (const msg of resp.msgs || []) {
-          await handleInboundWeixinMessage(msg);
+          const latest = findAccount(accountId) || account;
+          await handleInboundWeixinMessage(latest, msg);
         }
       } catch (error) {
         if (signal.aborted) break;
         consecutiveFailures += 1;
-        weixinLastError = error instanceof Error ? error.message : String(error);
+        status.lastError = error instanceof Error ? error.message : String(error);
         await sleep(consecutiveFailures >= 3 ? 30_000 : 2_000, signal);
         if (consecutiveFailures >= 3) consecutiveFailures = 0;
       }
     }
-    weixinPolling = false;
+    status.polling = false;
+  }
+
+  function ensureAccountLoop(accountId) {
+    if (!bridgeAbort || bridgeAbort.signal.aborted) return;
+    if (accountControllers.has(accountId)) return;
+    const ctrl = new AbortController();
+    const onParentAbort = () => ctrl.abort();
+    bridgeAbort.signal.addEventListener("abort", onParentAbort, { once: true });
+    accountControllers.set(accountId, ctrl);
+    void runAccountLoop(accountId, ctrl.signal).finally(() => {
+      bridgeAbort?.signal.removeEventListener("abort", onParentAbort);
+      if (accountControllers.get(accountId) === ctrl) accountControllers.delete(accountId);
+    });
+  }
+
+  function stopAccountLoop(accountId) {
+    const ctrl = accountControllers.get(accountId);
+    if (ctrl) {
+      ctrl.abort();
+      accountControllers.delete(accountId);
+    }
+    accountRuntimeStatus.delete(accountId);
   }
 
   async function runHobLoop(signal) {
@@ -873,7 +1078,9 @@ export function createWeixinBridge({
     if (bridgeAbort) return;
     bridgeAbort = new AbortController();
     void runHobLoop(bridgeAbort.signal);
-    void runWeixinLoop(bridgeAbort.signal);
+    for (const acc of accounts) {
+      ensureAccountLoop(acc.accountId);
+    }
   }
 
   async function stop() {
@@ -881,15 +1088,16 @@ export function createWeixinBridge({
     const ctrl = bridgeAbort;
     bridgeAbort = null;
     ctrl.abort();
-    const token = currentBotToken();
-    if (token) {
-      await ilink.notifyStop({ baseUrl: currentApiBaseUrl(), token }).catch(() => {});
+    for (const acc of accounts) {
+      if (acc.botToken) {
+        await ilink.notifyStop({ baseUrl: (acc.baseUrl || defaultBaseUrl).trim(), token: acc.botToken }).catch(() => {});
+      }
     }
-    qrPage?.close();
+    accountControllers.clear();
   }
 
   // -------------------------------------------------------------------------
-  // 二维码扫码登录状态机（供 hob/login 工具与对话工具共用）
+  // 二维码扫码登录状态机（支持绑定多个微信账号到不同默认助手）
   // -------------------------------------------------------------------------
   async function runQrBackgroundPoller(session) {
     let refreshCount = 1;
@@ -915,18 +1123,16 @@ export function createWeixinBridge({
             session.message = "已扫码，请在手机微信点击确认登录";
             break;
           case "scaned_but_redirect":
-            if (res.redirect_host) {
-              session.pollBaseUrl = `https://${res.redirect_host}`;
-            }
+            if (res.redirect_host) session.pollBaseUrl = `https://${res.redirect_host}`;
             session.status = "scaned";
             session.message = "已扫码，正在校验区域网关...";
             break;
           case "need_verifycode":
             session.status = "need_verifycode";
-            session.message = "请在本地二维码页面输入手机微信显示的数字验证码";
+            session.message = "请在下方输入手机微信显示的数字验证码";
             break;
           case "binded_redirect":
-            if (currentBotToken()) {
+            if (accounts.length > 0) {
               session.status = "confirmed";
               session.pollState = "done";
               session.message = "已绑定当前微信 ClawBot";
@@ -953,7 +1159,7 @@ export function createWeixinBridge({
               const refreshed = await ilink.fetchQRCode({
                 baseUrl: defaultBaseUrl,
                 botType: DEFAULT_BOT_TYPE,
-                localTokenList: currentBotToken() ? [currentBotToken()] : [],
+                localTokenList: accounts.map((a) => a.botToken).slice(-10),
               });
               session.qrcode = refreshed.qrcode;
               session.qrcodeUrl = refreshed.qrcode_img_content;
@@ -970,25 +1176,34 @@ export function createWeixinBridge({
               session.done = true;
               return;
             }
-            credentials = {
-              botToken: res.bot_token,
-              accountId: res.ilink_bot_id,
-              baseUrl: res.baseurl || defaultBaseUrl,
-              boundUserId: res.ilink_user_id || "",
-              updatedAt: new Date().toISOString(),
-            };
-            store.saveCredentials(credentials);
-            if (credentials.boundUserId) {
-              lastActiveUserId = credentials.boundUserId;
+            {
+              const targetAid = session.bindAssistantId || defaultAssistantId;
+              const saved = store.upsertAccount({
+                accountId: res.ilink_bot_id,
+                botToken: res.bot_token,
+                baseUrl: res.baseurl || defaultBaseUrl,
+                boundUserId: res.ilink_user_id || "",
+                defaultAssistantId: targetAid,
+                syncBuf: "",
+                contextTokens: {},
+              });
+              reloadAccounts();
+              watchedAssistants.add(targetAid);
+              if (saved.boundUserId) {
+                lastActiveUserId = saved.boundUserId;
+              }
+              lastActiveAccountId = saved.accountId;
               persistBridgeState();
+              ensureAccountLoop(saved.accountId);
+              void ensureSeededAssistant(targetAid);
+
+              session.boundAccountId = saved.accountId;
+              session.status = "confirmed";
+              session.pollState = "done";
+              session.message = `微信扫码绑定成功！（${saved.accountId} -> ${assistantDisplayName(targetAid)}）`;
+              session.done = true;
+              onAuthChanged?.();
             }
-            sessionPausedUntil = 0;
-            weixinLastError = "";
-            session.status = "confirmed";
-            session.pollState = "done";
-            session.message = "微信扫码绑定成功！";
-            session.done = true;
-            onAuthChanged?.();
             return;
         }
       } catch (error) {
@@ -1005,8 +1220,9 @@ export function createWeixinBridge({
     }
   }
 
-  async function startQrLogin({ force = false } = {}) {
-    if (!force && activeQr && !activeQr.done && Date.now() < activeQr.expiresAtMs) {
+  async function startQrLogin({ force = false, assistantId = "" } = {}) {
+    const bindAssistantId = String(assistantId || "").trim() || defaultAssistantId;
+    if (!force && activeQr && !activeQr.done && activeQr.bindAssistantId === bindAssistantId && Date.now() < activeQr.expiresAtMs) {
       return activeQr;
     }
     if (activeQr) activeQr.abortController.abort();
@@ -1014,27 +1230,26 @@ export function createWeixinBridge({
     const qrResp = await ilink.fetchQRCode({
       baseUrl: defaultBaseUrl,
       botType: DEFAULT_BOT_TYPE,
-      localTokenList: currentBotToken() ? [currentBotToken()] : [],
+      localTokenList: accounts.map((a) => a.botToken).slice(-10),
     });
     const token = randomUUID();
     const expiresAtMs = Date.now() + 5 * 60_000;
     const session = {
       token,
+      bindAssistantId,
       qrcode: qrResp.qrcode,
       qrcodeUrl: qrResp.qrcode_img_content,
       displayUrl: qrResp.qrcode_img_content,
       pollBaseUrl: defaultBaseUrl,
       status: "wait",
       pollState: "pending",
-      message: "请使用手机微信扫描二维码并确认",
+      message: `请使用手机微信扫描二维码绑定到「${assistantDisplayName(bindAssistantId)}」`,
       expiresAtMs,
       expiresAt: new Date(expiresAtMs).toISOString(),
       done: false,
       abortController: new AbortController(),
     };
     activeQr = session;
-    qrSessions.set(token, session);
-
     void runQrBackgroundPoller(session);
     return session;
   }
@@ -1047,65 +1262,108 @@ export function createWeixinBridge({
   }
 
   function getLoginStatus() {
-    const token = currentBotToken();
-    if (!token) {
+    if (accounts.length === 0) {
       return {
         signedIn: false,
         startLabel: "微信扫码登录",
-        detail: "未绑定微信 ClawBot，点击登录生成二维码",
+        detail: "未绑定微信 ClawBot，点击登录或对主助手说「登录微信」生成二维码",
       };
     }
+    const primary = primaryAccount();
+    const anyPaused = accounts.some((a) => (accountRuntimeStatus.get(a.accountId)?.pausedUntil || 0) > Date.now());
     return {
       signedIn: true,
-      account: credentials.accountId || "weixin-clawbot",
+      account: accounts.length === 1 ? (primary.accountId || "weixin-clawbot") : `${accounts.length} 个微信账号`,
       detail: [
-        `已绑定 ${credentials.accountId || "微信 ClawBot"}`,
-        credentials.boundUserId ? `主用户 ${credentials.boundUserId}` : null,
-        sessionPausedUntil > Date.now() ? "凭据已过期，请重新扫码" : null,
+        `已绑定 ${accounts.map((a) => a.accountId).join("、")}`,
+        primary?.boundUserId ? `主用户 ${primary.boundUserId}` : null,
+        anyPaused ? "存在凭据已过期账号，请重新扫码" : null,
       ].filter(Boolean).join(" · "),
     };
   }
 
-  async function logout() {
+  async function logout(accountId = "") {
     if (activeQr) activeQr.abortController.abort();
     activeQr = null;
-    const token = currentBotToken();
-    if (token) {
-      await ilink.notifyStop({ baseUrl: currentApiBaseUrl(), token }).catch(() => {});
+    if (accountId) {
+      const target = findAccount(accountId);
+      if (target?.botToken) {
+        await ilink.notifyStop({ baseUrl: (target.baseUrl || defaultBaseUrl).trim(), token: target.botToken }).catch(() => {});
+      }
+      stopAccountLoop(accountId);
+      store.removeAccount(accountId);
+      reloadAccounts();
+      delete activeAssistantByAccount[accountId];
+      delete pairedUsersByAccount[accountId];
+      persistBridgeState();
+      onAuthChanged?.();
+      return;
     }
-    credentials = null;
-    store.clearCredentials();
-    store.clearSyncBuf();
-    store.clearContextTokens();
+
+    for (const acc of accounts) {
+      if (acc.botToken) {
+        await ilink.notifyStop({ baseUrl: (acc.baseUrl || defaultBaseUrl).trim(), token: acc.botToken }).catch(() => {});
+      }
+      stopAccountLoop(acc.accountId);
+    }
+    store.clearAllAccounts();
+    reloadAccounts();
+    for (const k of Object.keys(activeAssistantByAccount)) delete activeAssistantByAccount[k];
+    for (const k of Object.keys(pairedUsersByAccount)) delete pairedUsersByAccount[k];
     typingTicketCache.clear();
+    persistBridgeState();
     onAuthChanged?.();
   }
 
+  function bindAccountAssistant(accountId, assistantId) {
+    const acc = findAccount(accountId);
+    if (!acc) throw new Error(`未找到微信账号：${accountId}`);
+    const aid = String(assistantId || "").trim() || defaultAssistantId;
+    store.upsertAccount({ accountId, defaultAssistantId: aid });
+    reloadAccounts();
+    activeAssistantByAccount[accountId] = aid;
+    watchedAssistants.add(aid);
+    persistBridgeState();
+    void ensureSeededAssistant(aid);
+    return findAccount(accountId);
+  }
+
   function getQrSession(token) {
-    return qrSessions.get(token);
+    return activeQr?.token === token ? activeQr : null;
   }
 
   function submitVerifyCode(token, code) {
-    const s = qrSessions.get(token);
-    if (s) s.pendingVerifyCode = code;
+    if (activeQr && (!token || activeQr.token === token)) activeQr.pendingVerifyCode = code;
   }
 
   function getStatus() {
+    const primary = primaryAccount();
+    const pair = getActivePairingCode();
     return {
-      weixinSignedIn: Boolean(currentBotToken()),
-      accountId: credentials?.accountId || "",
-      boundUserId: credentials?.boundUserId || "",
+      weixinSignedIn: accounts.length > 0,
+      accountId: primary?.accountId || "",
+      boundUserId: primary?.boundUserId || "",
       lastActiveUserId,
-      pushRecipient: resolvePushRecipient(),
-      weixinPolling,
-      weixinLastError,
+      pushRecipient: resolveRecipientForAccount(primary),
+      weixinPolling: [...accountRuntimeStatus.values()].some((s) => s.polling),
+      weixinLastError: [...accountRuntimeStatus.values()].map((s) => s.lastError).filter(Boolean).join("; "),
       hobConnected,
       hobLastError,
-      targetAssistantId: activeAssistantId,
+      dmPolicy,
+      ...(pair ? { pairingCode: pair } : {}),
+      targetAssistantId: activeAssistantForAccount(primary),
       defaultAssistantId,
       watchedAssistants: [...watchedAssistants],
       syncAllAssistants,
-      pendingApprovals: [...pendingApprovals.values()].map((ap) => ({ id: ap.id, title: ap.title })),
+      accounts: accounts.map((a) => ({
+        accountId: a.accountId,
+        boundUserId: a.boundUserId || "",
+        defaultAssistantId: a.defaultAssistantId || defaultAssistantId,
+        activeAssistantId: activeAssistantForAccount(a),
+        polling: accountRuntimeStatus.get(a.accountId)?.polling === true,
+        lastError: accountRuntimeStatus.get(a.accountId)?.lastError || "",
+      })),
+      pendingApprovals: [...pendingApprovals.values()].map((ap) => ({ id: ap.id, assistantId: ap.assistantId, title: ap.title })),
     };
   }
 
@@ -1116,17 +1374,26 @@ export function createWeixinBridge({
     pollQrLogin,
     getLoginStatus,
     logout,
+    bindAccountAssistant,
+    generatePairingCode,
     getQrSession,
     submitVerifyCode,
     getStatus,
-    sendToWeixin: async (text, userId) => sendTextToWeixin(userId || resolvePushRecipient(), text),
-    sendFileToWeixin: async (filePath, caption, userId) => {
-      const recipient = userId || resolvePushRecipient();
+    sendToWeixin: async (text, userId = "", accountId = "") => {
+      const acc = (accountId && findAccount(accountId)) || primaryAccount();
+      return sendTextToAccount(acc, userId || resolveRecipientForAccount(acc), text);
+    },
+    sendFileToWeixin: async (filePath, caption = "", userId = "", accountId = "") => {
+      const acc = (accountId && findAccount(accountId)) || primaryAccount();
+      const recipient = userId || resolveRecipientForAccount(acc);
       const { buffer } = await hob.downloadFile(filePath);
-      await sendMediaBufferToWeixin(recipient, buffer, basename(filePath), caption);
+      await sendMediaBufferToAccount(acc, recipient, buffer, basename(filePath), caption);
       return { recipient, filePath };
     },
-    handleInboundWeixinMessage,
+    handleInboundWeixinMessage: (msg, accountId = "") => {
+      const acc = (accountId && findAccount(accountId)) || primaryAccount();
+      return handleInboundWeixinMessage(acc, msg);
+    },
     handleHobEvent,
   };
 }

@@ -1,9 +1,9 @@
 /**
  * 微信官方 ClawBot（iLink 协议）Hob MCP 常驻服务入口：
  * - 暴露 hob/login 四个标准登录工具（支持插件页扫码绑定、轮询与退出）
- * - 暴露 wechat_login_qr 与卡片回调工具，直接在 Hob 对话流内渲染高清 PNG 二维码卡片（Docker/远程部署免开外部端口）
- * - 暴露供 Hob 助手调用的微信状态与主动发送工具
- * - 启动后台双向桥接（微信长轮询 <-> Hob 主助手消息/审批/任务/文件 SSE）
+ * - 暴露 wechat_login_qr 与卡片回调工具，直接在 Hob 对话流内渲染高清 PNG 二维码卡片
+ * - 支持多微信 ClawBot 账号并发接入与 wechat_accounts / wechat_pair_code 管理工具
+ * - 启动后台双向桥接（多账号微信长轮询 <-> Hob 多助手消息/审批/任务/文件 SSE）
  */
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +14,7 @@ import { createStateStore } from "./state-store.mjs";
 import { renderQrPngDataUri, renderQrText } from "./qr-encode.mjs";
 import { createWeixinBridge } from "./bridge.mjs";
 
-const SERVER_INFO = { name: "weixin-clawbot", version: "1.1.0" };
+const SERVER_INFO = { name: "weixin-clawbot", version: "1.2.0" };
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 
 function errorToolResult(message) {
@@ -39,9 +39,10 @@ function parseBoolEnv(value, fallback = true) {
 
 function buildQrCard(session) {
   const pngSrc = renderQrPngDataUri(session.qrcodeUrl, { margin: 4, pixelSize: 8 });
+  const targetNote = session.bindAssistantId ? `（绑定默认助手：**${session.bindAssistantId}**）` : "";
   const elements = [
     { tag: "img", src: pngSrc, alt: "微信 ClawBot 扫码二维码" },
-    { tag: "markdown", content: `请使用**手机微信**扫描上方二维码并点击确认。\n当前状态：${session.message || "等待扫码..."}` },
+    { tag: "markdown", content: `请使用**手机微信**扫描上方二维码并点击确认${targetNote}。\n当前状态：${session.message || "等待扫码..."}` },
   ];
   if (session.status === "need_verifycode") {
     elements.push({
@@ -62,7 +63,7 @@ function buildQrCard(session) {
       },
       {
         weight: 1,
-        elements: [{ tag: "button", text: "刷新二维码", type: "default", behaviors: [{ type: "callback", value: { op: "refresh" } }] }],
+        elements: [{ tag: "button", text: "刷新二维码", type: "default", behaviors: [{ type: "callback", value: { op: "refresh", assistantId: session.bindAssistantId } }] }],
       },
     ],
   });
@@ -86,7 +87,7 @@ function buildConnectedCard(status) {
     header: { title: { tag: "plain_text", content: "微信 ClawBot 已连接" } },
     body: {
       elements: [
-        { tag: "div", icon: "check", text: status.detail || "微信扫码绑定成功，现在可以直接在微信给主助手发消息。" },
+        { tag: "div", icon: "check", text: status.detail || "微信扫码绑定成功，现在可以直接在微信给助手发消息。" },
       ],
     },
   };
@@ -134,19 +135,39 @@ const LOGIN_TOOLS = [
 const MODEL_TOOLS = [
   {
     name: "wechat_status",
-    description: "查看微信 ClawBot 接入状态、绑定账号、Hob SSE 事件连接状态与待确认审批。",
+    description: "查看微信 ClawBot 接入状态、多账号列表、Hob SSE 事件连接状态与待确认审批。",
     inputSchema: { type: "object", properties: {} },
     annotations: { readOnlyHint: true },
   },
   {
     name: "wechat_login_qr",
-    description: "发起微信 ClawBot 扫码绑定，并在对话中直接展示可扫描的二维码卡片。",
+    description: "发起微信 ClawBot 扫码绑定，并在对话中直接展示可扫描的二维码卡片；可指定 assistantId 绑定新微信账号到特定助手。",
     inputSchema: {
       type: "object",
       properties: {
+        assistantId: { type: "string", description: "可选：为该微信账号绑定的默认助手 ID（如 hob、dev）" },
         refresh: { type: "boolean", description: "是否强制刷新新二维码" },
       },
     },
+    annotations: { readOnlyHint: false },
+  },
+  {
+    name: "wechat_accounts",
+    description: "管理已绑定的多个微信 ClawBot 账号：查看列表（list）、绑定到指定默认助手（bind）或移除账号（remove）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "bind", "remove"], description: "操作类型，默认 list" },
+        accountId: { type: "string", description: "目标微信 accountId（bind/remove 时必填）" },
+        assistantId: { type: "string", description: "要绑定的目标助手 ID（bind 时必填）" },
+      },
+    },
+    annotations: { readOnlyHint: false },
+  },
+  {
+    name: "wechat_pair_code",
+    description: "生成一次性 6 位微信配对码（10 分钟有效），让未在白名单的微信用户在微信里发送 /pair <配对码> 完成授权绑定。",
+    inputSchema: { type: "object", properties: {} },
     annotations: { readOnlyHint: false },
   },
   {
@@ -157,6 +178,7 @@ const MODEL_TOOLS = [
       properties: {
         text: { type: "string", description: "要发送的文本内容" },
         userId: { type: "string", description: "可选接收者 ilink_user_id；留空则发给默认绑定用户" },
+        accountId: { type: "string", description: "可选指定发送的微信账号 accountId" },
       },
       required: ["text"],
     },
@@ -171,6 +193,7 @@ const MODEL_TOOLS = [
         path: { type: "string", description: "文件在 Hob 中的路径（如任务产出文件或生成图片路径）" },
         caption: { type: "string", description: "可选附带的文本说明" },
         userId: { type: "string", description: "可选接收者 ilink_user_id；留空则发给默认绑定用户" },
+        accountId: { type: "string", description: "可选指定发送的微信账号 accountId" },
       },
       required: ["path"],
     },
@@ -190,11 +213,13 @@ export function createWeixinServer(options = {}) {
     syncAllAssistants: parseBoolEnv(env.SYNC_ALL_ASSISTANTS, false),
     allowUserIds: env.ALLOW_USER_IDS || "",
     pushTargetUserId: env.PUSH_TARGET_USER_ID || "",
+    dmPolicy: env.DM_POLICY || "owner",
     notifyJobEvents: parseBoolEnv(env.NOTIFY_JOB_EVENTS, true),
     sendTyping: parseBoolEnv(env.SEND_TYPING, true),
     baseUrl: env.ILINK_BASE_URL || DEFAULT_ILINK_BASE_URL,
     cdnBaseUrl: env.ILINK_CDN_BASE_URL || DEFAULT_ILINK_CDN_BASE_URL,
     manualBotToken: env.BOT_TOKEN || "",
+    ...(typeof options.chunkDelayMs === "number" ? { chunkDelayMs: options.chunkDelayMs } : {}),
   };
 
   const store = options.store || createStateStore(dataDir);
@@ -210,7 +235,7 @@ export function createWeixinServer(options = {}) {
     store,
     ilink,
     hob,
-    qrPage: null,
+    fetch: options.fetch,
     onAuthChanged: () => {
       notify?.({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
     },
@@ -255,17 +280,19 @@ export function createWeixinServer(options = {}) {
         return structuredToolResult(status, JSON.stringify(status, null, 2));
       }
       if (name === "wechat_login_qr") {
-        const session = await bridge.startQrLogin({ force: args.refresh === true });
+        const assistantId = typeof args.assistantId === "string" ? args.assistantId.trim() : "";
+        const session = await bridge.startQrLogin({ force: args.refresh === true, assistantId });
         const card = buildQrCard(session);
         let asciiQr = "";
         try { asciiQr = renderQrText(session.qrcodeUrl, 1); } catch { /* ignore */ }
         return structuredToolResult(
           {
             url: session.qrcodeUrl,
+            assistantId: session.bindAssistantId,
             expiresAt: session.expiresAt,
           },
           [
-            "已在上方卡片展示微信扫码登录二维码，请使用手机微信扫一扫并确认授权。",
+            `已在上方卡片展示微信扫码登录二维码（绑定助手：${session.bindAssistantId}），请使用手机微信扫一扫并确认授权。`,
             `备用微信链接：${session.qrcodeUrl}`,
             asciiQr ? `\n\`\`\`\n${asciiQr}\n\`\`\`` : "",
           ].filter(Boolean).join("\n"),
@@ -295,7 +322,8 @@ export function createWeixinServer(options = {}) {
           };
         }
         if (op === "refresh") {
-          const session = await bridge.startQrLogin({ force: true });
+          const assistantId = String(action.value?.assistantId || "");
+          const session = await bridge.startQrLogin({ force: true, assistantId });
           return {
             content: [],
             _meta: {
@@ -308,7 +336,7 @@ export function createWeixinServer(options = {}) {
         if (poll.state === "done") {
           const st = bridge.getLoginStatus();
           return {
-            content: [{ type: "text", text: "微信 ClawBot 扫码绑定成功！" }],
+            content: [{ type: "text", text: poll.message || "微信 ClawBot 扫码绑定成功！" }],
             _meta: {
               "hob/card": buildConnectedCard(st),
               "hob/toast": { type: "success", content: "微信 ClawBot 绑定成功" },
@@ -334,11 +362,37 @@ export function createWeixinServer(options = {}) {
           },
         };
       }
+      if (name === "wechat_accounts") {
+        const action = typeof args.action === "string" ? args.action : "list";
+        if (action === "bind") {
+          const accountId = typeof args.accountId === "string" ? args.accountId.trim() : "";
+          const assistantId = typeof args.assistantId === "string" ? args.assistantId.trim() : "";
+          if (!accountId || !assistantId) return errorToolResult("bind 操作需要提供 accountId 和 assistantId");
+          const updated = bridge.bindAccountAssistant(accountId, assistantId);
+          return structuredToolResult({ ok: true, account: updated }, `已将微信账号 ${accountId} 绑定到助手 ${assistantId}`);
+        }
+        if (action === "remove") {
+          const accountId = typeof args.accountId === "string" ? args.accountId.trim() : "";
+          if (!accountId) return errorToolResult("remove 操作需要提供 accountId");
+          await bridge.logout(accountId);
+          return structuredToolResult({ ok: true, accountId }, `已移除微信账号 ${accountId}`);
+        }
+        const st = bridge.getStatus();
+        return structuredToolResult({ accounts: st.accounts }, JSON.stringify(st.accounts, null, 2));
+      }
+      if (name === "wechat_pair_code") {
+        const pair = bridge.generatePairingCode();
+        return structuredToolResult(
+          pair,
+          `已生成一次性配对码：${pair.code}（有效期至 ${pair.expiresAt}）。请在需要授权的微信号向机器人发送：\n/pair ${pair.code}`,
+        );
+      }
       if (name === "wechat_send_message") {
         const text = typeof args.text === "string" ? args.text.trim() : "";
         if (!text) return errorToolResult("text 不能为空");
         const userId = typeof args.userId === "string" ? args.userId.trim() : "";
-        const res = await bridge.sendToWeixin(text, userId);
+        const accountId = typeof args.accountId === "string" ? args.accountId.trim() : "";
+        const res = await bridge.sendToWeixin(text, userId, accountId);
         return structuredToolResult({ ok: true, ...res }, "已发送到微信");
       }
       if (name === "wechat_send_file") {
@@ -346,7 +400,8 @@ export function createWeixinServer(options = {}) {
         if (!filePath) return errorToolResult("path 不能为空");
         const caption = typeof args.caption === "string" ? args.caption : "";
         const userId = typeof args.userId === "string" ? args.userId.trim() : "";
-        const res = await bridge.sendFileToWeixin(filePath, caption, userId);
+        const accountId = typeof args.accountId === "string" ? args.accountId.trim() : "";
+        const res = await bridge.sendFileToWeixin(filePath, caption, userId, accountId);
         return structuredToolResult({ ok: true, ...res }, `已发送文件到微信：${filePath}`);
       }
       return errorToolResult(`未知工具：${name}`);

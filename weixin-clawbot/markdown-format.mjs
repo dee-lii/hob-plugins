@@ -1,9 +1,21 @@
 /**
- * 微信消息格式化与审批答复解析工具：
- * 1. 清理微信端渲染不佳的 Markdown 语法并按长度切片；
- * 2. 将 Hob 审批卡与后台任务事件渲染为清晰的微信文本；
- * 3. 安全解析用户在微信端的简洁审批答复（仅匹配显式指令或选项，避免误吞普通对话）。
+ * 微信消息格式化、外链图片提取、代码块安全切片与审批/多助手指令解析工具。
  */
+
+/** 从回复文本中提取外链图片（![alt](https://...)），同时从正文中清理图片标记。 */
+export function extractMarkdownImages(text, maxImages = 6) {
+  const urls = [];
+  const seen = new Set();
+  const stripped = String(text || "").replace(/!\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/gi, (_, _alt, rawUrl) => {
+    const url = String(rawUrl || "").trim();
+    if (url && !seen.has(url) && urls.length < maxImages) {
+      seen.add(url);
+      urls.push(url);
+    }
+    return "";
+  });
+  return { text: stripped, imageUrls: urls };
+}
 
 /** 清理微信端不支持或易错乱的 Markdown 语法，保留正文与代码块可读性。 */
 export function formatWeixinMarkdown(text) {
@@ -15,7 +27,7 @@ export function formatWeixinMarkdown(text) {
     return `\u0000CODE_BLOCK_${idx}\u0000`;
   });
 
-  // 移除图片语法 ![alt](url)，图片附件已通过媒体通道单独发送
+  // 移除图片语法 ![alt](url)（外链图片会先由 extractMarkdownImages 提取发送）
   out = out.replace(/!\[[^\]]*\]\([^)]*\)/g, "");
   // 简化过多井号标题（H4-H6 -> 加粗文本）
   out = out.replace(/^#{4,6}\s+(.+)$/gm, "**$1**");
@@ -29,22 +41,76 @@ export function formatWeixinMarkdown(text) {
   return out;
 }
 
-/** 按换行边界将长文本拆分为多条适合微信发送的消息块。 */
+/**
+ * 按换行与代码块边界将长文本拆分为多条适合微信发送的消息块，
+ * 避免在 ```...``` 代码块内部切断时丢失围栏闭合。
+ */
 export function splitWeixinText(text, maxLen = 3500) {
   const input = String(text || "").trim();
   if (!input) return [];
   if (input.length <= maxLen) return [input];
 
   const chunks = [];
-  let rest = input;
-  while (rest.length > maxLen) {
-    let cut = rest.lastIndexOf("\n\n", maxLen);
-    if (cut < Math.floor(maxLen * 0.4)) cut = rest.lastIndexOf("\n", maxLen);
-    if (cut < Math.floor(maxLen * 0.4)) cut = maxLen;
-    chunks.push(rest.slice(0, cut).trimEnd());
-    rest = rest.slice(cut).trimStart();
+  const lines = input.split("\n");
+  let current = "";
+  let activeFenceHeader = "";
+
+  const pushCurrent = () => {
+    if (!current.trim()) {
+      current = "";
+      return;
+    }
+    if (activeFenceHeader) {
+      chunks.push(`${current.trimEnd()}\n\`\`\``);
+      current = `${activeFenceHeader}\n`;
+    } else {
+      chunks.push(current.trim());
+      current = "";
+    }
+  };
+
+  for (const rawLine of lines) {
+    const fenceMatch = /^(`{3,})(.*)$/.exec(rawLine.trim());
+    const candidate = current ? `${current}\n${rawLine}` : rawLine;
+
+    // 预留关闭围栏的 4 个字符空间
+    const reserve = activeFenceHeader ? 4 : 0;
+    if (candidate.length + reserve <= maxLen) {
+      current = candidate;
+      if (fenceMatch) {
+        activeFenceHeader = activeFenceHeader ? "" : rawLine.trim();
+      }
+      continue;
+    }
+
+    if (current.trim()) {
+      pushCurrent();
+      const nextCandidate = current ? `${current}${rawLine}` : rawLine;
+      if (nextCandidate.length + (activeFenceHeader ? 4 : 0) <= maxLen) {
+        current = nextCandidate;
+        if (fenceMatch) activeFenceHeader = activeFenceHeader ? "" : rawLine.trim();
+        continue;
+      }
+    }
+
+    // 单行本身超过上限时硬切
+    let rest = rawLine;
+    while (rest.length > 0) {
+      const prefixLen = current.length ? current.length + 1 : 0;
+      const room = Math.max(64, maxLen - prefixLen - (activeFenceHeader ? 4 : 0));
+      const slice = rest.slice(0, room);
+      rest = rest.slice(room);
+      current = current ? `${current}${current.endsWith("\n") ? "" : "\n"}${slice}` : slice;
+      if (rest.length > 0) pushCurrent();
+    }
+    if (fenceMatch) {
+      activeFenceHeader = activeFenceHeader ? "" : rawLine.trim();
+    }
   }
-  if (rest) chunks.push(rest);
+
+  if (current.trim() && current.trim() !== activeFenceHeader) {
+    chunks.push(activeFenceHeader ? `${current.trimEnd()}\n\`\`\`` : current.trim());
+  }
   return chunks.filter(Boolean);
 }
 
@@ -81,7 +147,7 @@ export function formatApprovalMessage(approval, assistantLabel = "Hob") {
       }
     }
     lines.push("");
-    lines.push(`可直接回复选项字母（A / B / C）或 同意 / 拒绝；自定义说明请发：/reply 你的回复`);
+    lines.push("可直接回复选项字母（A / B / C）或 同意 / 拒绝；自定义说明请发：/reply 你的回复");
     lines.push(`审批编号：${approval.id}`);
   }
   return lines.join("\n");
@@ -159,7 +225,6 @@ export function parseWeixinApprovalReply(text, pendingApprovals) {
   const trimmed = String(text || "").trim();
   if (!trimmed) return null;
 
-  // 1. 显式带编号：#ap-xxx <内容>
   const explicitId = /^#([A-Za-z0-9_-]+)\s+([\s\S]+)$/.exec(trimmed);
   if (explicitId) {
     const target = pendingApprovals.find((item) => item.id === explicitId[1]);
@@ -174,10 +239,8 @@ export function parseWeixinApprovalReply(text, pendingApprovals) {
     return { approval: target, body: quick ?? { text: rest } };
   }
 
-  // 默认指向最新的一条待确认审批
   const latest = pendingApprovals[pendingApprovals.length - 1];
 
-  // 2. 显式命令 /reply 或 /approve
   const cmdMatch = /^\/(?:reply|approve)\s+([\s\S]+)$/i.exec(trimmed);
   if (cmdMatch) {
     const rest = cmdMatch[1].trim();
@@ -190,14 +253,12 @@ export function parseWeixinApprovalReply(text, pendingApprovals) {
     return { approval: latest, body: quick ?? { text: rest } };
   }
 
-  // 3. 多题卡直接以 1:... 2:... 回复
   if (latest.questions?.length) {
     const multi = parseMultiQuestionPayload(latest, trimmed);
     if (multi) return { approval: latest, body: multi };
     return null;
   }
 
-  // 4. 单题卡仅识别明确的选项字母或快捷确认/拒绝词，避免误吞普通聊天消息
   const quick = parseSingleQuestionPayload(latest, trimmed);
   if (quick) return { approval: latest, body: quick };
   return null;

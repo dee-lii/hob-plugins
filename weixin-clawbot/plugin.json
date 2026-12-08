@@ -1,7 +1,7 @@
 {
   "name": "weixin-clawbot",
   "displayName": "微信 ClawBot",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Connect official WeChat ClawBot (iLink protocol) to your Hob main assistant for bidirectional messaging, ask-before-act approvals, background job notifications, and encrypted media/file transfer.",
   "homepage": "https://github.com/FFatTiger/hob-plugins",
   "userConfig": {
@@ -34,6 +34,13 @@
       "type": "string",
       "title": "允许的微信用户 ID（白名单）",
       "description": "多个 ilink_user_id 用英文逗号分隔；留空时默认仅允许扫码绑定的本人账号交互。"
+    },
+    "DM_POLICY": {
+      "type": "string",
+      "title": "私聊访问策略",
+      "description": "owner 仅允许扫码绑定人/已配对用户；pairing 允许陌生微信号通过 /pair 配对码授权；allowlist 严格限制仅允许白名单用户。",
+      "options": ["owner", "pairing", "allowlist"],
+      "default": "owner"
     },
     "PUSH_TARGET_USER_ID": {
       "type": "string",

@@ -161,8 +161,9 @@ async function startFakeHob() {
 }
 
 async function startFakeIlink() {
-  let qrStatusCalls = 0;
-  const inboundQueue = [];
+  let qrSeq = 0;
+  const qrStatusByToken = new Map();
+  const inboundByToken = new Map();
   const sentMessages = [];
   const typingCalls = [];
   const cdnStorage = new Map();
@@ -171,26 +172,39 @@ async function startFakeIlink() {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
 
+    if (req.method === "GET" && url.pathname === "/remote-chart.png") {
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.end(Buffer.from("remote-png-payload"));
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/ilink/bot/get_bot_qrcode") {
+      qrSeq += 1;
+      const qrToken = `qr-token-${qrSeq}`;
+      qrStatusByToken.set(qrToken, { calls: 0, idx: qrSeq });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
-        qrcode: "qr-token-1",
-        qrcode_img_content: "https://liteapp.weixin.qq.com/q/test-qr-1",
+        qrcode: qrToken,
+        qrcode_img_content: `https://liteapp.weixin.qq.com/q/test-qr-${qrSeq}`,
       }));
       return;
     }
 
     if (req.method === "GET" && url.pathname === "/ilink/bot/get_qrcode_status") {
-      qrStatusCalls += 1;
+      const qrToken = url.searchParams.get("qrcode") || "qr-token-1";
+      const state = qrStatusByToken.get(qrToken) || { calls: 0, idx: 1 };
+      state.calls += 1;
+      qrStatusByToken.set(qrToken, state);
       res.writeHead(200, { "Content-Type": "application/json" });
-      if (qrStatusCalls === 1) {
+      if (state.calls === 1) {
         res.end(JSON.stringify({ status: "scaned" }));
       } else {
+        const idx = state.idx;
         res.end(JSON.stringify({
           status: "confirmed",
-          bot_token: "bot-token-xyz",
-          ilink_bot_id: "bot-id-001",
-          ilink_user_id: "wx-user-001",
+          bot_token: idx === 1 ? "bot-token-xyz" : `bot-token-${idx}`,
+          ilink_bot_id: `bot-id-00${idx}`,
+          ilink_user_id: idx === 1 ? "wx-user-001" : `wx-user-00${idx}`,
           baseurl: `http://127.0.0.1:${server.address().port}`,
         }));
       }
@@ -225,8 +239,10 @@ async function startFakeIlink() {
     }
 
     if (req.method === "POST" && url.pathname === "/ilink/bot/getupdates") {
-      if (inboundQueue.length > 0) {
-        const msgs = inboundQueue.splice(0, inboundQueue.length);
+      const auth = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
+      const queue = inboundByToken.get(auth) || [];
+      if (queue.length > 0) {
+        const msgs = queue.splice(0, queue.length);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ret: 0, msgs, get_updates_buf: `cursor-${Date.now()}` }));
         return;
@@ -238,11 +254,13 @@ async function startFakeIlink() {
     }
 
     if (req.method === "POST" && url.pathname === "/ilink/bot/sendmessage") {
+      const auth = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
       let body = "";
       for await (const c of req) body += c;
-      sentMessages.push(JSON.parse(body || "{}"));
+      const parsed = JSON.parse(body || "{}");
+      sentMessages.push({ botToken: auth, ...parsed });
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ret: 0, message_id: 9007199254740999 }));
+      res.end(`{"ret":0,"message_id":${9007199254741000n + BigInt(sentMessages.length)}}`);
       return;
     }
 
@@ -293,7 +311,10 @@ async function startFakeIlink() {
     sentMessages,
     typingCalls,
     cdnStorage,
-    pushInbound: (msg) => inboundQueue.push(msg),
+    pushInbound: (msg, botToken = "bot-token-xyz") => {
+      if (!inboundByToken.has(botToken)) inboundByToken.set(botToken, []);
+      inboundByToken.get(botToken).push(msg);
+    },
     putEncryptedInboundMedia(keyBytes, plaintext) {
       const param = `in-${Date.now()}-${Math.random()}`;
       cdnStorage.set(param, encryptAesEcb(plaintext, keyBytes));
@@ -415,11 +436,12 @@ test("微信 ClawBot 插件完整端到端流程：扫码登录 -> 双向收发�
     assert.equal(cardDone._meta?.["hob/toast"]?.type, "success");
     assert.equal(cardDone._meta?.["hob/card"]?.header?.title?.content, "微信 ClawBot 已连接");
 
-    const credPath = join(dataDir, "credentials.json");
-    const creds = JSON.parse(readFileSync(credPath, "utf8"));
-    assert.equal(creds.botToken, "bot-token-xyz");
-    assert.equal(creds.boundUserId, "wx-user-001");
-    assert.equal(statSync(credPath).mode & 0o777, 0o600);
+    const accountsPath = join(dataDir, "accounts.json");
+    const savedAccounts = JSON.parse(readFileSync(accountsPath, "utf8")).accounts;
+    assert.equal(savedAccounts.length, 1);
+    assert.equal(savedAccounts[0].botToken, "bot-token-xyz");
+    assert.equal(savedAccounts[0].boundUserId, "wx-user-001");
+    assert.equal(statSync(accountsPath).mode & 0o777, 0o600);
 
     // 2. 微信用户发送文本 + AES-128-ECB 加密图片
     const aesKey = randomBytes(16);
@@ -452,13 +474,43 @@ test("微信 ClawBot 插件完整端到端流程：扫码登录 -> 双向收发�
     fakeHob.emitEvent({
       type: "item",
       assistantId: "hob",
-      item: { kind: "assistant", id: "a-stream-1", at: new Date().toISOString(), text: "收到，图片已分析完成！", streaming: false },
+      item: {
+        kind: "assistant",
+        id: "a-stream-1",
+        at: new Date().toISOString(),
+        text: `收到，图片已分析完成！\n![图表](${fakeIlink.baseUrl}/remote-chart.png)`,
+        streaming: false,
+      },
     });
 
-    await waitFor(() => fakeIlink.sentMessages.some((m) => m.msg.item_list?.[0]?.text_item?.text?.includes("收到，图片已分析完成！")));
-    const replyMsg = fakeIlink.sentMessages.find((m) => m.msg.item_list?.[0]?.text_item?.text?.includes("收到，图片已分析完成！"));
+    const replyMsg = await waitFor(() => fakeIlink.sentMessages.find((m) => m.msg.item_list?.[0]?.text_item?.text?.includes("收到，图片已分析完成！")));
     assert.equal(replyMsg.msg.context_token, "ctx-token-1");
     assert.equal(replyMsg.msg.to_user_id, "wx-user-001");
+    // 外链 Markdown 图片应自动转为原生微信 IMAGE 消息
+    const remoteImgMsg = await waitFor(() => fakeIlink.sentMessages.find((m) => m.msg.item_list?.[0]?.type === 2));
+    assert.deepEqual(
+      decryptAesEcb(
+        fakeIlink.cdnStorage.get(remoteImgMsg.msg.item_list[0].image_item.media.encrypt_query_param),
+        parseAesKey(remoteImgMsg.msg.item_list[0].image_item.media.aes_key),
+      ),
+      Buffer.from("remote-png-payload"),
+    );
+
+    // 3b. 引用还原（仅带 svr_id 时从本地引用缓存恢复原文）
+    const replyIdx = fakeIlink.sentMessages.indexOf(replyMsg);
+    const replySvrId = String(9007199254741000n + BigInt(replyIdx + 1));
+    fakeIlink.pushInbound({
+      message_id: "10001b",
+      from_user_id: "wx-user-001",
+      message_type: 1,
+      context_token: "ctx-token-1b",
+      item_list: [{
+        type: 1,
+        ref_msg: { svr_id: replySvrId },
+        text_item: { text: "请详细展开" },
+      }],
+    });
+    await waitFor(() => fakeHob.receivedMessages.some((m) => m.text.includes("[引用：收到，图片已分析完成！]") && m.text.includes("请详细展开")));
 
     // 4. Hob 产生图片条目 -> 加密上传到 iLink CDN 并发回微信
     const outImgPath = "/tmp/hob-out-1.png";
@@ -470,7 +522,7 @@ test("微信 ClawBot 插件完整端到端流程：扫码登录 -> 双向收发�
       item: { kind: "image", id: "img-out-1", at: new Date().toISOString(), prompt: "chart", startedAt: new Date().toISOString(), status: "done", path: outImgPath },
     });
 
-    const imgSent = await waitFor(() => fakeIlink.sentMessages.find((m) => m.msg.item_list?.[0]?.type === 2));
+    const imgSent = await waitFor(() => fakeIlink.sentMessages.filter((m) => m.msg.item_list?.[0]?.type === 2)[1]);
     const imgItem = imgSent.msg.item_list[0].image_item;
     const encryptedOnCdn = fakeIlink.cdnStorage.get(imgItem.media.encrypt_query_param);
     assert.deepEqual(decryptAesEcb(encryptedOnCdn, parseAesKey(imgItem.media.aes_key)), outImgBytes);
@@ -494,6 +546,8 @@ test("微信 ClawBot 插件完整端到端流程：扫码登录 -> 双向收发�
       },
     });
     await waitFor(() => fakeIlink.sentMessages.some((m) => m.msg.item_list?.[0]?.text_item?.text?.includes("【Hob 请求确认】是否继续部署？")));
+    // 等待审批前应先发过一次 CANCEL typing (status: 2)
+    assert.ok(fakeIlink.typingCalls.some((c) => c.status === 2));
 
     fakeIlink.pushInbound({
       message_id: "10002",
@@ -562,7 +616,54 @@ test("微信 ClawBot 插件完整端到端流程：扫码登录 -> 双向收发�
     });
     await waitFor(() => fakeHob.receivedMessages.some((m) => m.assistantId === "dev" && m.text === "继续修一下测试"));
 
-    // 8. 微信 /stop 指令 & MCP wechat_send_message 工具
+    // 8. 陌生人配对码与多微信账号绑定测试（新增第二个微信 Bot 专绑 dev）
+    fakeIlink.pushInbound({
+      message_id: "10002f",
+      from_user_id: "wx-stranger-99",
+      message_type: 1,
+      context_token: "ctx-stranger",
+      item_list: [{ type: 1, text_item: { text: "我是陌生人" } }],
+    });
+    await waitFor(() => fakeIlink.sentMessages.some((m) => m.msg.to_user_id === "wx-stranger-99" && m.msg.item_list?.[0]?.text_item?.text?.includes("开放访问")));
+
+    const pairRes = await mcp.callTool("wechat_pair_code");
+    const pairCode = pairRes.structuredContent.code;
+    fakeIlink.pushInbound({
+      message_id: "10002g",
+      from_user_id: "wx-stranger-99",
+      message_type: 1,
+      context_token: "ctx-stranger-2",
+      item_list: [{ type: 1, text_item: { text: `/pair ${pairCode}` } }],
+    });
+    await waitFor(() => fakeIlink.sentMessages.some((m) => m.msg.to_user_id === "wx-stranger-99" && m.msg.item_list?.[0]?.text_item?.text?.includes("配对成功")));
+
+    // 绑定第二个微信账号到 dev
+    const qr2 = await mcp.callTool("wechat_login_qr", { assistantId: "dev", refresh: true });
+    assert.equal(qr2.structuredContent.assistantId, "dev");
+    await waitFor(async () => {
+      const p2 = await mcp.callTool("wechat_login_poll");
+      return p2.structuredContent.state === "done";
+    });
+    const accList = await mcp.callTool("wechat_accounts", { action: "list" });
+    assert.equal(accList.structuredContent.accounts.length, 2);
+
+    fakeIlink.pushInbound({
+      message_id: "20001",
+      from_user_id: "wx-user-002",
+      message_type: 1,
+      context_token: "ctx-bot2",
+      item_list: [{ type: 1, text_item: { text: "直接给2号机器人的dev发消息" } }],
+    }, "bot-token-2");
+    await waitFor(() => fakeHob.receivedMessages.some((m) => m.assistantId === "dev" && m.text === "直接给2号机器人的dev发消息"));
+
+    fakeHob.emitEvent({
+      type: "item",
+      assistantId: "dev",
+      item: { kind: "assistant", id: "dev-a-2", at: new Date().toISOString(), text: "2号机器人已收到。", streaming: false },
+    });
+    await waitFor(() => fakeIlink.sentMessages.some((m) => m.botToken === "bot-token-2" && m.msg.item_list?.[0]?.text_item?.text?.includes("2号机器人已收到。")));
+
+    // 9. 微信 /stop 指令 & MCP wechat_send_message 工具
     fakeIlink.pushInbound({
       message_id: "10003",
       from_user_id: "wx-user-001",
