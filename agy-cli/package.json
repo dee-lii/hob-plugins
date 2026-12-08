@@ -1,8 +1,0 @@
-{
-  "name": "hob-plugin-agy-cli",
-  "version": "1.0.0",
-  "private": true,
-  "dependencies": {
-    "@magpie-community/opencode-agy-cli-auth": "https://raw.githubusercontent.com/magpie-community/plugins/dist/tgz/magpie-community-opencode-agy-cli-auth-0.1.140.tgz"
-  }
-}

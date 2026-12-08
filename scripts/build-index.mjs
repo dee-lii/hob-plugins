@@ -64,4 +64,4 @@ plugins.sort((a, b) => {
   const ai = prior.indexOf(a.id), bi = prior.indexOf(b.id);
   return (ai < 0 ? Number.MAX_SAFE_INTEGER : ai) - (bi < 0 ? Number.MAX_SAFE_INTEGER : bi) || a.id.localeCompare(b.id);
 });
-writeFileSync(join(root, "index.json"), `${JSON.stringify({ name: "Hob 官方", plugins }, null, 2)}\n`);
+writeFileSync(join(root, "index.json"), `${JSON.stringify({ name: "dee-lii/hob-plugins", plugins }, null, 2)}\n`);
