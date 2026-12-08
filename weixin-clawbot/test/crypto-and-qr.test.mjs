@@ -15,7 +15,9 @@ import {
   formatApprovalMessage,
   formatJobMessage,
   formatWeixinMarkdown,
+  parseAssistantMention,
   parseWeixinApprovalReply,
+  resolveAssistantMatch,
   splitWeixinText,
 } from "../markdown-format.mjs";
 
@@ -126,4 +128,17 @@ test("Markdown 清理、切片、审批格式化与解析", () => {
 
   const jobMsg = formatJobMessage({ title: "重构模块", status: "done", durationMs: 12500, summary: "全部通过" }, "ended");
   assert.ok(jobMsg.includes("✅ 后台任务已完成：重构模块（用时 12.5s）"));
+
+  const assistants = [
+    { id: "hob", name: "Hob", duty: "主助手" },
+    { id: "dev", name: "开发", duty: "写代码" },
+    { id: "po", name: "产品负责人", duty: "排需求" },
+  ];
+  assert.equal(resolveAssistantMatch("开发", assistants).assistant.id, "dev");
+  assert.equal(resolveAssistantMatch("PO", assistants).assistant.id, "po");
+  assert.deepEqual(parseAssistantMention("@开发 修一下构建", assistants), {
+    assistant: assistants[1],
+    body: "修一下构建",
+  });
+  assert.equal(parseAssistantMention("普通文本 @开发", assistants), null);
 });

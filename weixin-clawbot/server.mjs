@@ -14,7 +14,7 @@ import { createStateStore } from "./state-store.mjs";
 import { renderQrPngDataUri, renderQrText } from "./qr-encode.mjs";
 import { createWeixinBridge } from "./bridge.mjs";
 
-const SERVER_INFO = { name: "weixin-clawbot", version: "1.0.1" };
+const SERVER_INFO = { name: "weixin-clawbot", version: "1.1.0" };
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 
 function errorToolResult(message) {
@@ -187,6 +187,7 @@ export function createWeixinServer(options = {}) {
     hobUrl: env.HOB_URL || "http://127.0.0.1:30148",
     hobPassword: env.HOB_PASSWORD || "",
     targetAssistantId: env.TARGET_ASSISTANT_ID || "hob",
+    syncAllAssistants: parseBoolEnv(env.SYNC_ALL_ASSISTANTS, false),
     allowUserIds: env.ALLOW_USER_IDS || "",
     pushTargetUserId: env.PUSH_TARGET_USER_ID || "",
     notifyJobEvents: parseBoolEnv(env.NOTIFY_JOB_EVENTS, true),

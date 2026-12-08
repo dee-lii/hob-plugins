@@ -44,11 +44,19 @@ async function startFakeHob() {
 
     if (req.method === "GET" && url.pathname === "/api/bootstrap") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ assistants: [{ id: "hob", name: "Hob" }], approvals: [], jobs: [] }));
+      res.end(JSON.stringify({
+        assistants: [
+          { id: "hob", name: "Hob", duty: "主助手", primary: true, hidden: false },
+          { id: "dev", name: "开发", duty: "写代码与修 Bug", primary: false, hidden: false },
+          { id: "po", name: "产品负责人", duty: "梳理需求", primary: false, hidden: true },
+        ],
+        approvals: [],
+        jobs: [],
+      }));
       return;
     }
 
-    if (req.method === "GET" && url.pathname === "/api/assistants/hob/items") {
+    if (req.method === "GET" && /^\/api\/assistants\/[^/]+\/items$/.test(url.pathname)) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ items: [{ kind: "assistant", id: "hist-1", at: "2026-01-01T00:00:00Z", text: "历史消息" }], hasMore: false }));
       return;
@@ -98,18 +106,20 @@ async function startFakeHob() {
       return;
     }
 
-    if (req.method === "POST" && url.pathname === "/api/assistants/hob/messages") {
+    const msgMatch = /^\/api\/assistants\/([^/]+)\/messages$/.exec(url.pathname);
+    if (req.method === "POST" && msgMatch) {
+      const assistantId = decodeURIComponent(msgMatch[1]);
       let body = "";
       for await (const chunk of req) body += chunk;
       const parsed = JSON.parse(body || "{}");
       const id = `u-${receivedMessages.length + 1}`;
-      receivedMessages.push(parsed);
+      receivedMessages.push({ assistantId, ...parsed });
       res.writeHead(202, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ item: { kind: "user", id, at: new Date().toISOString(), text: parsed.text || "" } }));
       return;
     }
 
-    if (req.method === "POST" && url.pathname === "/api/assistants/hob/stop") {
+    if (req.method === "POST" && /^\/api\/assistants\/[^/]+\/stop$/.test(url.pathname)) {
       stoppedCount += 1;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true }));
@@ -427,6 +437,7 @@ test("微信 ClawBot 插件完整端到端流程：扫码登录 -> 双向收发�
     });
 
     await waitFor(() => fakeHob.receivedMessages.length === 1);
+    assert.equal(fakeHob.receivedMessages[0].assistantId, "hob");
     assert.equal(fakeHob.receivedMessages[0].text, "帮我看看这张图");
     assert.equal(fakeHob.receivedMessages[0].files.length, 1);
     assert.deepEqual(fakeHob.uploadedFiles.get(fakeHob.receivedMessages[0].files[0]), fakePng);
@@ -507,7 +518,51 @@ test("微信 ClawBot 插件完整端到端流程：扫码登录 -> 双向收发�
     });
     await waitFor(() => fakeIlink.sentMessages.some((m) => m.msg.item_list?.[0]?.text_item?.text?.includes("后台任务已完成：数据清洗")));
 
-    // 7. 微信 /stop 指令 & MCP wechat_send_message 工具
+    // 7. 多助手交互：/assistants 列表、@开发 点名、/use 切换默认助手
+    fakeIlink.pushInbound({
+      message_id: "10002b",
+      from_user_id: "wx-user-001",
+      message_type: 1,
+      context_token: "ctx-token-2b",
+      item_list: [{ type: 1, text_item: { text: "/assistants" } }],
+    });
+    await waitFor(() => fakeIlink.sentMessages.some((m) => m.msg.item_list?.[0]?.text_item?.text?.includes("【Hob 助手列表】")));
+
+    fakeIlink.pushInbound({
+      message_id: "10002c",
+      from_user_id: "wx-user-001",
+      message_type: 1,
+      context_token: "ctx-token-2c",
+      item_list: [{ type: 1, text_item: { text: "@开发 帮我排查构建报错" } }],
+    });
+    await waitFor(() => fakeHob.receivedMessages.some((m) => m.assistantId === "dev" && m.text === "帮我排查构建报错"));
+
+    fakeHob.emitEvent({
+      type: "item",
+      assistantId: "dev",
+      item: { kind: "assistant", id: "dev-a-1", at: new Date().toISOString(), text: "已定位报错原因。", streaming: false },
+    });
+    await waitFor(() => fakeIlink.sentMessages.some((m) => m.msg.item_list?.[0]?.text_item?.text?.includes("【开发】\n已定位报错原因。")));
+
+    fakeIlink.pushInbound({
+      message_id: "10002d",
+      from_user_id: "wx-user-001",
+      message_type: 1,
+      context_token: "ctx-token-2d",
+      item_list: [{ type: 1, text_item: { text: "/use 开发" } }],
+    });
+    await waitFor(() => fakeIlink.sentMessages.some((m) => m.msg.item_list?.[0]?.text_item?.text?.includes("默认对话助手已切换为：开发")));
+
+    fakeIlink.pushInbound({
+      message_id: "10002e",
+      from_user_id: "wx-user-001",
+      message_type: 1,
+      context_token: "ctx-token-2e",
+      item_list: [{ type: 1, text_item: { text: "继续修一下测试" } }],
+    });
+    await waitFor(() => fakeHob.receivedMessages.some((m) => m.assistantId === "dev" && m.text === "继续修一下测试"));
+
+    // 8. 微信 /stop 指令 & MCP wechat_send_message 工具
     fakeIlink.pushInbound({
       message_id: "10003",
       from_user_id: "wx-user-001",

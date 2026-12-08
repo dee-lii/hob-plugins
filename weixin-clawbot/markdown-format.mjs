@@ -49,8 +49,9 @@ export function splitWeixinText(text, maxLen = 3500) {
 }
 
 /** 将 Hob Approval 审批对象格式化为微信可读卡片消息。 */
-export function formatApprovalMessage(approval) {
-  const lines = [`【Hob 请求确认】${approval.title}`];
+export function formatApprovalMessage(approval, assistantLabel = "Hob") {
+  const prefix = assistantLabel ? `${assistantLabel} ` : "";
+  const lines = [`【${prefix}请求确认】${approval.title}`];
   if (approval.detail?.trim()) lines.push(approval.detail.trim());
 
   if (Array.isArray(approval.questions) && approval.questions.length > 0) {
@@ -203,16 +204,17 @@ export function parseWeixinApprovalReply(text, pendingApprovals) {
 }
 
 /** 格式化后台任务进度通知。 */
-export function formatJobMessage(job, phase) {
+export function formatJobMessage(job, phase, assistantLabel = "") {
+  const tag = assistantLabel ? `【${assistantLabel}】` : "";
   if (phase === "running") {
-    return `⏳ 后台任务已启动：${job.title}`;
+    return `⏳ ${tag}后台任务已启动：${job.title}`;
   }
   const icons = { done: "✅", stuck: "⚠️", failed: "❌", stopped: "⏹️" };
   const labels = { done: "已完成", stuck: "已卡住", failed: "失败", stopped: "已停止" };
   const icon = icons[job.status] || "ℹ️";
   const label = labels[job.status] || job.status;
   const secs = typeof job.durationMs === "number" ? `（用时 ${(job.durationMs / 1000).toFixed(1)}s）` : "";
-  const lines = [`${icon} 后台任务${label}：${job.title}${secs}`];
+  const lines = [`${icon} ${tag}后台任务${label}：${job.title}${secs}`];
   if (job.statusReason) lines.push(`原因：${job.statusReason}`);
   if (job.summary?.trim()) {
     const summary = formatWeixinMarkdown(job.summary.trim());
@@ -220,4 +222,42 @@ export function formatJobMessage(job, phase) {
     lines.push(summary.length > 1500 ? `${summary.slice(0, 1500)}\n...(完整报告可在 Hob 查看)` : summary);
   }
   return lines.join("\n");
+}
+
+/** 根据用户输入的 id 或显示名匹配 Hob 助手（支持精确匹配与唯一前缀/包含匹配）。 */
+export function resolveAssistantMatch(query, assistants) {
+  const needle = String(query || "").trim();
+  if (!needle || !Array.isArray(assistants) || !assistants.length) return { ok: false, matches: [] };
+  const lower = needle.toLowerCase();
+
+  const exactId = assistants.find((a) => a.id.toLowerCase() === lower);
+  if (exactId) return { ok: true, assistant: exactId };
+
+  const exactName = assistants.filter((a) => String(a.name || "").trim().toLowerCase() === lower);
+  if (exactName.length === 1) return { ok: true, assistant: exactName[0] };
+  if (exactName.length > 1) return { ok: false, matches: exactName };
+
+  const partial = assistants.filter((a) => (
+    a.id.toLowerCase().includes(lower) || String(a.name || "").toLowerCase().includes(lower)
+  ));
+  if (partial.length === 1) return { ok: true, assistant: partial[0] };
+  return { ok: false, matches: partial };
+}
+
+/** 解析单条消息开头的 "@助手名 消息内容" 点名语法。 */
+export function parseAssistantMention(text, assistants) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed.startsWith("@")) return null;
+  const match = /^@([^\s:：,，]+)(?:[\s:：,，]+([\s\S]*))?$/.exec(trimmed);
+  if (!match) return null;
+  const resolved = resolveAssistantMatch(match[1], assistants);
+  if (!resolved.ok) {
+    return resolved.matches.length > 1
+      ? { ambiguous: resolved.matches, query: match[1] }
+      : { notFound: match[1] };
+  }
+  return {
+    assistant: resolved.assistant,
+    body: (match[2] || "").trim(),
+  };
 }

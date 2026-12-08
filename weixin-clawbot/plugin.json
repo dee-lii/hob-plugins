@@ -1,7 +1,7 @@
 {
   "name": "weixin-clawbot",
   "displayName": "微信 ClawBot",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Connect official WeChat ClawBot (iLink protocol) to your Hob main assistant for bidirectional messaging, ask-before-act approvals, background job notifications, and encrypted media/file transfer.",
   "homepage": "https://github.com/FFatTiger/hob-plugins",
   "userConfig": {
@@ -20,9 +20,15 @@
     },
     "TARGET_ASSISTANT_ID": {
       "type": "string",
-      "title": "目标助手 ID",
-      "description": "默认接入主助手 hob，如需桥接到其他助手可填写对应助手 ID。",
+      "title": "默认目标助手 ID",
+      "description": "微信消息默认发给哪个助手（默认主助手 hob）；绑定后也可直接在微信用 /use 或 @助手名 切换任意助手。",
       "default": "hob"
+    },
+    "SYNC_ALL_ASSISTANTS": {
+      "type": "boolean",
+      "title": "同步全部助手消息",
+      "description": "开启后，Hob 中所有助手的回复、审批与任务都会同步到微信；关闭时仅同步默认助手及在微信中用 /use、@ 或 /watch 启用过的助手。",
+      "default": false
     },
     "ALLOW_USER_IDS": {
       "type": "string",
@@ -85,7 +91,7 @@
         "en": "Connect official WeChat ClawBot (iLink protocol) to your Hob main assistant for bidirectional chat, interactive approvals, job notifications, and encrypted media transfer."
       },
       "description": {
-        "zh": "将你的 Hob 主助手接入微信官方 ClawBot（基于 iLink HTTP/JSON 长轮询协议，无需灰色模拟客户端）：\n1. 在插件详情页填入 Hob 登录密码后保存。\n2. 直接在主助手对话发送「登录微信」，即可在对话卡片内直接展示可扫描二维码（Docker/远程部署同样可用）；也可在插件页点「登录」打开微信扫码链接。\n3. 扫码绑定后，在微信里直接给 ClawBot 发消息即可与 Hob 主助手双向对话、回复 A/B/C 审批确认、接收后台任务进度及收发图片文件。",
+        "zh": "将你的 Hob 主助手及多个专业助手接入微信官方 ClawBot（基于 iLink HTTP/JSON 长轮询协议，无需灰色模拟客户端）：\n1. 在插件详情页填入 Hob 登录密码后保存。\n2. 在主助手对话发送「登录微信」，即可在对话卡片内直接展示可扫描二维码（Docker/远程部署同样可用）；也可在插件页点「登录」打开微信扫码链接。\n3. 支持多助手协同：在微信发送 /assistants 查看全部助手，/use <助手> 切换默认助手，@助手名 <内容> 临时点名指定助手，/watch <助手> 订阅推送，回复 A/B/C 审批并支持加密图片与文件收发。",
         "en": "Bridge your Hob main assistant to the official WeChat ClawBot via the iLink HTTP/JSON long-polling protocol:\n1. Enter your Hob password and click Sign In to bind via WeChat QR scan.\n2. Send messages directly from WeChat to your Hob main assistant and receive replies in real time.\n3. Answer Hob ask-before-act approval prompts directly from WeChat (reply A/B/C or approve/reject).\n4. Receive background job and proactive notifications, plus encrypted image and file transfers via WeChat CDN."
       },
       "risk": {

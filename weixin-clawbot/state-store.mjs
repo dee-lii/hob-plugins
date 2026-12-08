@@ -92,6 +92,8 @@ export function createStateStore(dataDir) {
       pushedApprovalIds: Array.isArray(raw?.pushedApprovalIds) ? raw.pushedApprovalIds.slice(-MAX_TRACKED_IDS) : [],
       pushedJobStates: raw?.pushedJobStates && typeof raw.pushedJobStates === "object" ? raw.pushedJobStates : {},
       lastActiveUserId: typeof raw?.lastActiveUserId === "string" ? raw.lastActiveUserId : "",
+      activeAssistantId: typeof raw?.activeAssistantId === "string" ? raw.activeAssistantId : "",
+      watchedAssistantIds: Array.isArray(raw?.watchedAssistantIds) ? raw.watchedAssistantIds.filter((x) => typeof x === "string" && x) : [],
     };
   }
 
@@ -104,6 +106,8 @@ export function createStateStore(dataDir) {
         pushedApprovalIds: (state.pushedApprovalIds || []).slice(-MAX_TRACKED_IDS),
         pushedJobStates: trimmedJobs,
         lastActiveUserId: state.lastActiveUserId || "",
+        activeAssistantId: state.activeAssistantId || "",
+        watchedAssistantIds: Array.isArray(state.watchedAssistantIds) ? [...new Set(state.watchedAssistantIds)] : [],
       }, null, 2)}\n`,
       0o600,
     );

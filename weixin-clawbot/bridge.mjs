@@ -20,7 +20,9 @@ import {
   formatApprovalMessage,
   formatJobMessage,
   formatWeixinMarkdown,
+  parseAssistantMention,
   parseWeixinApprovalReply,
+  resolveAssistantMatch,
   splitWeixinText,
 } from "./markdown-format.mjs";
 
@@ -123,7 +125,8 @@ export function createWeixinBridge({
   log = (...args) => console.error("[weixin-clawbot]", ...args),
   onAuthChanged,
 }) {
-  const targetAssistantId = (config.targetAssistantId || "hob").trim() || "hob";
+  const defaultAssistantId = (config.targetAssistantId || "hob").trim() || "hob";
+  const syncAllAssistants = config.syncAllAssistants === true;
   const cdnBaseUrl = (config.cdnBaseUrl || DEFAULT_ILINK_CDN_BASE_URL).trim();
   const defaultBaseUrl = (config.baseUrl || DEFAULT_ILINK_BASE_URL).trim();
   const configuredAllowIds = parseAllowList(config.allowUserIds);
@@ -147,6 +150,14 @@ export function createWeixinBridge({
   const pushedApprovalIds = new Set(persisted.pushedApprovalIds);
   const pushedJobStates = new Map(Object.entries(persisted.pushedJobStates || {}));
   let lastActiveUserId = persisted.lastActiveUserId || "";
+  let activeAssistantId = persisted.activeAssistantId || defaultAssistantId;
+  const watchedAssistants = new Set([
+    defaultAssistantId,
+    activeAssistantId,
+    ...(persisted.watchedAssistantIds || []),
+  ]);
+  const assistantsCache = new Map();
+  const seededAssistants = new Set();
 
   const seenInboundMsgIds = new Set();
   const pendingApprovals = new Map();
@@ -170,7 +181,52 @@ export function createWeixinBridge({
       pushedApprovalIds: [...pushedApprovalIds],
       pushedJobStates: Object.fromEntries(pushedJobStates),
       lastActiveUserId,
+      activeAssistantId,
+      watchedAssistantIds: [...watchedAssistants],
     });
+  }
+
+  function assistantDisplayName(assistantId) {
+    return assistantsCache.get(assistantId)?.name || assistantId;
+  }
+
+  function isAssistantWatched(assistantId) {
+    return syncAllAssistants || watchedAssistants.has(assistantId);
+  }
+
+  function shouldShowAssistantPrefix(assistantId) {
+    return syncAllAssistants || watchedAssistants.size > 1 || assistantId !== defaultAssistantId;
+  }
+
+  function approvalCardLabel(assistantId) {
+    return shouldShowAssistantPrefix(assistantId) ? assistantDisplayName(assistantId) : "Hob";
+  }
+
+  async function refreshAssistantsList() {
+    const bootstrap = await hob.getBootstrap();
+    if (Array.isArray(bootstrap?.assistants)) {
+      assistantsCache.clear();
+      for (const a of bootstrap.assistants) {
+        if (a?.id) assistantsCache.set(a.id, a);
+      }
+    }
+    return [...assistantsCache.values()];
+  }
+
+  async function ensureSeededAssistant(assistantId) {
+    if (seededAssistants.has(assistantId)) return;
+    seededAssistants.add(assistantId);
+    const itemsPage = await hob.getAssistantItems(assistantId, 30).catch(() => null);
+    if (Array.isArray(itemsPage?.items)) {
+      let changed = false;
+      for (const item of itemsPage.items) {
+        if (item?.id && !sentItemIds.has(item.id)) {
+          sentItemIds.add(item.id);
+          changed = true;
+        }
+      }
+      if (changed) persistBridgeState();
+    }
   }
 
   function rememberSentItem(id) {
@@ -352,7 +408,7 @@ export function createWeixinBridge({
     }
 
     const textParts = [];
-    const uploadedPaths = [];
+    const pendingMediaItems = [];
     for (const item of msg.item_list || []) {
       if (item.type === MessageItemType.TEXT && item.text_item?.text) {
         let line = item.text_item.text;
@@ -369,60 +425,129 @@ export function createWeixinBridge({
         textParts.push(`[语音转文字] ${media.transcript}`);
       }
       if (media.encryptedQueryParam || media.fullUrl) {
-        try {
-          const buf = await ilink.downloadCdnMedia({
-            encryptedQueryParam: media.encryptedQueryParam,
-            fullUrl: media.fullUrl,
-            aesKeyBase64: media.aesKeyBase64,
-            cdnBaseUrl,
-          });
-          const uploaded = await hob.uploadFile(targetAssistantId, buf, media.filename, media.mime);
-          if (uploaded?.files?.length) uploadedPaths.push(...uploaded.files);
-          else if (uploaded?.file?.path) uploadedPaths.push(uploaded.file.path);
-        } catch (error) {
-          log(`下载/上传微信媒体失败: ${error instanceof Error ? error.message : String(error)}`);
-          textParts.push(`[收到${media.kind === "image" ? "图片" : "文件"} ${media.filename}，但下载失败：${error instanceof Error ? error.message : String(error)}]`);
-        }
+        pendingMediaItems.push(media);
       }
     }
 
-    const combinedText = textParts.join("\n").trim();
-    if (!combinedText && uploadedPaths.length === 0) return;
+    const rawText = textParts.join("\n").trim();
+    if (!rawText && pendingMediaItems.length === 0) return;
 
-    // 斜杠命令处理
-    if (uploadedPaths.length === 0 && /^\/help\b/i.test(combinedText)) {
-      await sendTextToWeixin(fromUserId, [
-        "【Hob 微信助手指令】",
-        "- 直接发送文字、图片或文件即可对话主助手",
-        "- 遇到待确认审批时，直接回复 A / B / C 或 同意 / 拒绝",
-        "- 自定义审批回复：/reply 你的内容（或 #<审批ID> 内容）",
-        "- /stop：停止主助手当前正在运行的回复",
-        "- /status：查看 Hob 连接与待处理审批状态",
-      ].join("\n"));
-      return;
-    }
+    // 多助手管理指令（无附件时生效）
+    if (pendingMediaItems.length === 0) {
+      if (/^\/help\b/i.test(rawText)) {
+        await sendTextToWeixin(fromUserId, [
+          "【Hob 微信助手指令】",
+          "- 直接发送文字、图片或文件即可对话当前默认助手",
+          "- /assistants（或 /list）：查看所有助手及当前状态",
+          "- /use <助手名或id>：切换默认对话的助手",
+          "- @助手名 <内容>：单条消息定向发给指定助手（支持带图片/文件）",
+          "- /watch <助手> / /unwatch <助手>：开启或取消某个助手的消息推送",
+          "- 遇到待确认审批时，直接回复 A / B / C 或 同意 / 拒绝（多条待批可用 #<id> A）",
+          "- /stop [助手]：停止当前（或指定）助手回合",
+          "- /status：查看连接、默认助手与待确认审批状态",
+        ].join("\n"));
+        return;
+      }
 
-    if (uploadedPaths.length === 0 && /^\/stop\b/i.test(combinedText)) {
-      await hob.stopAssistant(targetAssistantId);
-      await sendTextToWeixin(fromUserId, "⏹️ 已向 Hob 主助手发送停止指令。");
-      return;
-    }
+      if (/^\/(?:assistants|list)\b/i.test(rawText)) {
+        const list = await refreshAssistantsList().catch(() => [...assistantsCache.values()]);
+        if (!list.length) {
+          await sendTextToWeixin(fromUserId, "未获取到助手列表，请确认 Hob 已连接。");
+          return;
+        }
+        const visible = list.filter((a) => !a.hidden);
+        const hidden = list.filter((a) => a.hidden);
+        const formatRow = (a) => {
+          const marks = [
+            a.id === activeAssistantId ? "当前默认" : null,
+            isAssistantWatched(a.id) ? "同步中" : null,
+          ].filter(Boolean);
+          return `- ${a.name} (${a.id})${a.duty ? ` · ${a.duty}` : ""}${marks.length ? ` [${marks.join(" / ")}]` : ""}`;
+        };
+        const lines = [
+          `【Hob 助手列表】（当前默认：${assistantDisplayName(activeAssistantId)}）`,
+          ...visible.map(formatRow),
+          ...(hidden.length ? ["", "收起的助手：", ...hidden.map(formatRow)] : []),
+          "",
+          "发送「/use 助手名」切换默认助手，或「@助手名 内容」单次点名。",
+        ];
+        await sendTextToWeixin(fromUserId, lines.join("\n"));
+        return;
+      }
 
-    if (uploadedPaths.length === 0 && /^\/status\b/i.test(combinedText)) {
-      const pendingList = [...pendingApprovals.values()];
-      await sendTextToWeixin(fromUserId, [
-        `Hob 连接：${hobConnected ? "已连接" : `未连接（${hobLastError || "连接中"}）`}`,
-        `微信轮询：${weixinPolling ? "运行中" : "未启动"}`,
-        `目标助手：${targetAssistantId}`,
-        `待确认审批：${pendingList.length} 条`,
-        ...pendingList.map((ap) => `- ${ap.id}: ${ap.title}`),
-      ].join("\n"));
-      return;
-    }
+      const useMatch = /^\/(?:use|switch)\s+(.+)$/i.exec(rawText);
+      if (useMatch) {
+        const list = await refreshAssistantsList().catch(() => [...assistantsCache.values()]);
+        const resolved = resolveAssistantMatch(useMatch[1], list);
+        if (!resolved.ok) {
+          const hint = resolved.matches.length > 1
+            ? `匹配到多个助手：${resolved.matches.map((a) => `${a.name}(${a.id})`).join("、")}，请指定更精确的名字或 ID。`
+            : `未找到助手「${useMatch[1].trim()}」，发送 /assistants 查看全部可用助手。`;
+          await sendTextToWeixin(fromUserId, `⚠️ ${hint}`);
+          return;
+        }
+        activeAssistantId = resolved.assistant.id;
+        watchedAssistants.add(activeAssistantId);
+        persistBridgeState();
+        await ensureSeededAssistant(activeAssistantId);
+        await sendTextToWeixin(fromUserId, `✅ 默认对话助手已切换为：${resolved.assistant.name}（${resolved.assistant.id}）`);
+        return;
+      }
 
-    // 检查是否是在回答 Hob 的审批确认卡
-    if (uploadedPaths.length === 0) {
-      const approvalParsed = parseWeixinApprovalReply(combinedText, [...pendingApprovals.values()]);
+      const watchMatch = /^\/(watch|unwatch)\s+(.+)$/i.exec(rawText);
+      if (watchMatch) {
+        const isWatch = watchMatch[1].toLowerCase() === "watch";
+        const list = await refreshAssistantsList().catch(() => [...assistantsCache.values()]);
+        const resolved = resolveAssistantMatch(watchMatch[2], list);
+        if (!resolved.ok) {
+          await sendTextToWeixin(fromUserId, `⚠️ 未能唯一匹配助手「${watchMatch[2].trim()}」，发送 /assistants 查看列表。`);
+          return;
+        }
+        if (isWatch) {
+          watchedAssistants.add(resolved.assistant.id);
+          await ensureSeededAssistant(resolved.assistant.id);
+          persistBridgeState();
+          await sendTextToWeixin(fromUserId, `🔔 已开启「${resolved.assistant.name}」的微信消息同步。`);
+        } else {
+          watchedAssistants.delete(resolved.assistant.id);
+          persistBridgeState();
+          await sendTextToWeixin(fromUserId, `🔕 已关闭「${resolved.assistant.name}」的微信消息同步。`);
+        }
+        return;
+      }
+
+      const stopMatch = /^\/stop(?:\s+(.+))?$/i.exec(rawText);
+      if (stopMatch) {
+        let stopTarget = activeAssistantId;
+        if (stopMatch[1]?.trim()) {
+          const list = await refreshAssistantsList().catch(() => [...assistantsCache.values()]);
+          const resolved = resolveAssistantMatch(stopMatch[1], list);
+          if (!resolved.ok) {
+            await sendTextToWeixin(fromUserId, `⚠️ 未找到要停止的助手「${stopMatch[1].trim()}」。`);
+            return;
+          }
+          stopTarget = resolved.assistant.id;
+        }
+        await hob.stopAssistant(stopTarget);
+        await sendTextToWeixin(fromUserId, `⏹️ 已向「${assistantDisplayName(stopTarget)}」发送停止指令。`);
+        return;
+      }
+
+      if (/^\/status\b/i.test(rawText)) {
+        const pendingList = [...pendingApprovals.values()];
+        await sendTextToWeixin(fromUserId, [
+          `Hob 连接：${hobConnected ? "已连接" : `未连接（${hobLastError || "连接中"}）`}`,
+          `微信轮询：${weixinPolling ? "运行中" : "未启动"}`,
+          `当前默认助手：${assistantDisplayName(activeAssistantId)} (${activeAssistantId})`,
+          `同步模式：${syncAllAssistants ? "全部助手" : [...watchedAssistants].map((id) => `${assistantDisplayName(id)}(${id})`).join("、")}`,
+          `待确认审批：${pendingList.length} 条`,
+          ...pendingList.map((ap) => `- #${ap.id} [${assistantDisplayName(ap.assistantId)}] ${ap.title}`),
+        ].join("\n"));
+        return;
+      }
+
+      // 检查是否是在回答 Hob 的审批确认卡
+      const approvalParsed = parseWeixinApprovalReply(rawText, [...pendingApprovals.values()]);
       if (approvalParsed) {
         if (approvalParsed.error) {
           await sendTextToWeixin(fromUserId, `⚠️ ${approvalParsed.error}`);
@@ -442,24 +567,84 @@ export function createWeixinBridge({
       }
     }
 
-    // 正常消息转发给 Hob 主助手
+    // 检查是否通过 "@助手名 内容" 单条点名其他助手
+    let sendTargetId = activeAssistantId;
+    let finalText = rawText;
+    if (rawText.startsWith("@")) {
+      if (assistantsCache.size === 0) await refreshAssistantsList().catch(() => []);
+      const mention = parseAssistantMention(rawText, [...assistantsCache.values()]);
+      if (mention?.ambiguous) {
+        await sendTextToWeixin(fromUserId, `⚠️ @${mention.query} 匹配到多个助手：${mention.ambiguous.map((a) => `${a.name}(${a.id})`).join("、")}，请写全名或 ID。`);
+        return;
+      }
+      if (mention?.assistant) {
+        sendTargetId = mention.assistant.id;
+        finalText = mention.body;
+        if (!finalText && pendingMediaItems.length === 0) {
+          await sendTextToWeixin(fromUserId, `请在 @${mention.assistant.name} 后输入要发送的内容。`);
+          return;
+        }
+      }
+    }
+
+    if (!watchedAssistants.has(sendTargetId)) {
+      watchedAssistants.add(sendTargetId);
+      persistBridgeState();
+      await ensureSeededAssistant(sendTargetId);
+    }
+
+    const uploadedPaths = [];
+    const failedNotes = [];
+    for (const media of pendingMediaItems) {
+      try {
+        const buf = await ilink.downloadCdnMedia({
+          encryptedQueryParam: media.encryptedQueryParam,
+          fullUrl: media.fullUrl,
+          aesKeyBase64: media.aesKeyBase64,
+          cdnBaseUrl,
+        });
+        const uploaded = await hob.uploadFile(sendTargetId, buf, media.filename, media.mime);
+        if (uploaded?.files?.length) uploadedPaths.push(...uploaded.files);
+        else if (uploaded?.file?.path) uploadedPaths.push(uploaded.file.path);
+      } catch (error) {
+        log(`下载/上传微信媒体失败: ${error instanceof Error ? error.message : String(error)}`);
+        failedNotes.push(`[收到${media.kind === "image" ? "图片" : "文件"} ${media.filename}，但下载失败：${error instanceof Error ? error.message : String(error)}]`);
+      }
+    }
+    const combinedText = [finalText, ...failedNotes].filter(Boolean).join("\n").trim();
+    if (!combinedText && uploadedPaths.length === 0) return;
+
+    // 转发给目标 Hob 助手
     try {
       void maybeSendTyping(fromUserId, TypingStatus.TYPING);
-      const sent = await hob.sendAssistantMessage(targetAssistantId, {
+      const sent = await hob.sendAssistantMessage(sendTargetId, {
         text: combinedText,
         ...(uploadedPaths.length ? { files: uploadedPaths } : {}),
       });
       if (sent?.item?.id) rememberSentItem(sent.item.id);
     } catch (error) {
       await maybeSendTyping(fromUserId, TypingStatus.CANCEL);
-      await sendTextToWeixin(fromUserId, `❌ 发送给 Hob 主助手失败：${error instanceof Error ? error.message : String(error)}`);
+      await sendTextToWeixin(fromUserId, `❌ 发送给「${assistantDisplayName(sendTargetId)}」失败：${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
   async function handleHobEvent(event) {
     if (!event || typeof event !== "object") return;
 
-    if (event.type === "router-activity" && event.assistantId === targetAssistantId && !event.topicId) {
+    if (event.type === "assistant" && event.assistant?.id) {
+      assistantsCache.set(event.assistant.id, event.assistant);
+      return;
+    }
+
+    if (event.type === "assistant_removed" && event.id) {
+      assistantsCache.delete(event.id);
+      watchedAssistants.delete(event.id);
+      if (activeAssistantId === event.id) activeAssistantId = defaultAssistantId;
+      persistBridgeState();
+      return;
+    }
+
+    if (event.type === "router-activity" && isAssistantWatched(event.assistantId) && !event.topicId) {
       const recipient = resolvePushRecipient();
       if (event.activity && recipient) {
         void maybeSendTyping(recipient, TypingStatus.TYPING);
@@ -469,7 +654,7 @@ export function createWeixinBridge({
 
     if (event.type === "approval" && event.approval) {
       const approval = event.approval;
-      if (approval.assistantId !== targetAssistantId || approval.topicId || approval.groupId) return;
+      if (!isAssistantWatched(approval.assistantId) || approval.topicId || approval.groupId) return;
       if (approval.status !== "pending") {
         pendingApprovals.delete(approval.id);
         return;
@@ -481,7 +666,7 @@ export function createWeixinBridge({
 
       const recipient = resolvePushRecipient();
       if (recipient && currentBotToken()) {
-        await sendTextToWeixin(recipient, formatApprovalMessage(approval)).catch((error) => {
+        await sendTextToWeixin(recipient, formatApprovalMessage(approval, approvalCardLabel(approval.assistantId))).catch((error) => {
           log(`推送审批消息到微信失败: ${error instanceof Error ? error.message : String(error)}`);
         });
       }
@@ -490,8 +675,9 @@ export function createWeixinBridge({
 
     if (event.type === "job" && event.job) {
       const job = event.job;
-      if (job.assistantId !== targetAssistantId || job.topicId || job.groupId) return;
+      if (!isAssistantWatched(job.assistantId) || job.topicId || job.groupId) return;
       if (!notifyJobEvents) return;
+      const prefix = shouldShowAssistantPrefix(job.assistantId) ? assistantDisplayName(job.assistantId) : "";
       const prevStatus = pushedJobStates.get(job.id);
       if (prevStatus === job.status) return;
       if (job.status === "running" && prevStatus === undefined) {
@@ -499,7 +685,7 @@ export function createWeixinBridge({
         persistBridgeState();
         const recipient = resolvePushRecipient();
         if (recipient && currentBotToken()) {
-          await sendTextToWeixin(recipient, formatJobMessage(job, "running")).catch(() => {});
+          await sendTextToWeixin(recipient, formatJobMessage(job, "running", prefix)).catch(() => {});
         }
         return;
       }
@@ -508,18 +694,21 @@ export function createWeixinBridge({
         persistBridgeState();
         const recipient = resolvePushRecipient();
         if (recipient && currentBotToken()) {
-          await sendTextToWeixin(recipient, formatJobMessage(job, "ended")).catch(() => {});
+          await sendTextToWeixin(recipient, formatJobMessage(job, "ended", prefix)).catch(() => {});
         }
       }
       return;
     }
 
-    if (event.type === "item" && event.assistantId === targetAssistantId && !event.topicId && event.item) {
+    if (event.type === "item" && isAssistantWatched(event.assistantId) && !event.topicId && event.item) {
       const item = event.item;
       if (sentItemIds.has(item.id)) return;
 
       const recipient = resolvePushRecipient();
       if (!recipient || !currentBotToken()) return;
+
+      const prefix = shouldShowAssistantPrefix(event.assistantId) ? `【${assistantDisplayName(event.assistantId)}】\n` : "";
+      const mediaCaption = shouldShowAssistantPrefix(event.assistantId) ? `【${assistantDisplayName(event.assistantId)}】` : "";
 
       if (item.kind === "assistant") {
         if (item.streaming) return;
@@ -527,8 +716,8 @@ export function createWeixinBridge({
         if (!clean) return;
         rememberSentItem(item.id);
         await maybeSendTyping(recipient, TypingStatus.CANCEL);
-        await sendTextToWeixin(recipient, clean).catch((error) => {
-          log(`回传主助手消息到微信失败: ${error instanceof Error ? error.message : String(error)}`);
+        await sendTextToWeixin(recipient, `${prefix}${clean}`).catch((error) => {
+          log(`回传助手消息到微信失败: ${error instanceof Error ? error.message : String(error)}`);
         });
         return;
       }
@@ -537,7 +726,7 @@ export function createWeixinBridge({
         rememberSentItem(item.id);
         try {
           const { buffer } = await hob.downloadFile(item.path);
-          await sendMediaBufferToWeixin(recipient, buffer, basename(item.path));
+          await sendMediaBufferToWeixin(recipient, buffer, basename(item.path), mediaCaption);
         } catch (error) {
           log(`转发 Hob 图片到微信失败: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -548,7 +737,7 @@ export function createWeixinBridge({
         rememberSentItem(item.id);
         try {
           const { buffer } = await hob.downloadFile(item.path);
-          await sendMediaBufferToWeixin(recipient, buffer, item.name || basename(item.path));
+          await sendMediaBufferToWeixin(recipient, buffer, item.name || basename(item.path), mediaCaption);
         } catch (error) {
           log(`转发 Hob 文件到微信失败: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -561,7 +750,7 @@ export function createWeixinBridge({
           for (const filePath of item.files) {
             try {
               const { buffer } = await hob.downloadFile(filePath);
-              await sendMediaBufferToWeixin(recipient, buffer, basename(filePath));
+              await sendMediaBufferToWeixin(recipient, buffer, basename(filePath), mediaCaption);
             } catch {
               /* ignore single attachment failure */
             }
@@ -572,19 +761,20 @@ export function createWeixinBridge({
   }
 
   async function seedInitialHobState() {
-    const [bootstrap, itemsPage] = await Promise.all([
-      hob.getBootstrap().catch(() => null),
-      hob.getAssistantItems(targetAssistantId, 30).catch(() => null),
-    ]);
-    if (sentItemIds.size === 0 && Array.isArray(itemsPage?.items)) {
-      for (const item of itemsPage.items) {
-        if (item?.id) sentItemIds.add(item.id);
+    const bootstrap = await hob.getBootstrap().catch(() => null);
+    if (Array.isArray(bootstrap?.assistants)) {
+      assistantsCache.clear();
+      for (const a of bootstrap.assistants) {
+        if (a?.id) assistantsCache.set(a.id, a);
       }
-      persistBridgeState();
     }
+    const targets = syncAllAssistants
+      ? [...assistantsCache.keys()]
+      : [...watchedAssistants];
+    await Promise.all(targets.map((id) => ensureSeededAssistant(id)));
     if (Array.isArray(bootstrap?.approvals)) {
       for (const approval of bootstrap.approvals) {
-        if (approval.assistantId === targetAssistantId && !approval.topicId && !approval.groupId && approval.status === "pending") {
+        if (isAssistantWatched(approval.assistantId) && !approval.topicId && !approval.groupId && approval.status === "pending") {
           pendingApprovals.set(approval.id, approval);
         }
       }
@@ -911,7 +1101,10 @@ export function createWeixinBridge({
       weixinLastError,
       hobConnected,
       hobLastError,
-      targetAssistantId,
+      targetAssistantId: activeAssistantId,
+      defaultAssistantId,
+      watchedAssistants: [...watchedAssistants],
+      syncAllAssistants,
       pendingApprovals: [...pendingApprovals.values()].map((ap) => ({ id: ap.id, title: ap.title })),
     };
   }

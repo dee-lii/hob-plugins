@@ -10,6 +10,7 @@
         "HOB_URL": "${user_config.HOB_URL}",
         "HOB_PASSWORD": "${user_config.HOB_PASSWORD}",
         "TARGET_ASSISTANT_ID": "${user_config.TARGET_ASSISTANT_ID}",
+        "SYNC_ALL_ASSISTANTS": "${user_config.SYNC_ALL_ASSISTANTS}",
         "ALLOW_USER_IDS": "${user_config.ALLOW_USER_IDS}",
         "PUSH_TARGET_USER_ID": "${user_config.PUSH_TARGET_USER_ID}",
         "NOTIFY_JOB_EVENTS": "${user_config.NOTIFY_JOB_EVENTS}",
