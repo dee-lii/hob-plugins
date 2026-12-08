@@ -10,7 +10,7 @@ import {
   parseWeixinApiJson,
   randomWechatUin,
 } from "../ilink-crypto.mjs";
-import { encodeQrMatrix, renderQrSvg, renderQrText } from "../qr-encode.mjs";
+import { encodeQrMatrix, renderQrPngBuffer, renderQrPngDataUri, renderQrSvg, renderQrText } from "../qr-encode.mjs";
 import {
   formatApprovalMessage,
   formatJobMessage,
@@ -62,6 +62,11 @@ test("纯 JS QR 编码器生成合法矩阵、SVG 与终端文本", () => {
   const svg = renderQrSvg(url);
   assert.ok(svg.startsWith("<svg "));
   assert.ok(svg.includes("</svg>"));
+
+  const png = renderQrPngBuffer(url);
+  assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  const dataUri = renderQrPngDataUri(url);
+  assert.ok(dataUri.startsWith("data:image/png;base64,"));
 
   const text = renderQrText(url);
   assert.ok(text.split("\n").length > 10);

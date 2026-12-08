@@ -1,6 +1,7 @@
 /**
  * 微信官方 ClawBot（iLink 协议）Hob MCP 常驻服务入口：
  * - 暴露 hob/login 四个标准登录工具（支持插件页扫码绑定、轮询与退出）
+ * - 暴露 wechat_login_qr 与卡片回调工具，直接在 Hob 对话流内渲染高清 PNG 二维码卡片（Docker/远程部署免开外部端口）
  * - 暴露供 Hob 助手调用的微信状态与主动发送工具
  * - 启动后台双向桥接（微信长轮询 <-> Hob 主助手消息/审批/任务/文件 SSE）
  */
@@ -10,11 +11,10 @@ import { fileURLToPath } from "node:url";
 import { createIlinkClient, DEFAULT_ILINK_BASE_URL, DEFAULT_ILINK_CDN_BASE_URL } from "./ilink-client.mjs";
 import { createHobClient } from "./hob-client.mjs";
 import { createStateStore } from "./state-store.mjs";
-import { createQrPageServer } from "./qr-page.mjs";
-import { renderQrText } from "./qr-encode.mjs";
+import { renderQrPngDataUri, renderQrText } from "./qr-encode.mjs";
 import { createWeixinBridge } from "./bridge.mjs";
 
-const SERVER_INFO = { name: "weixin-clawbot", version: "1.0.0" };
+const SERVER_INFO = { name: "weixin-clawbot", version: "1.0.1" };
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 
 function errorToolResult(message) {
@@ -24,16 +24,72 @@ function errorToolResult(message) {
   };
 }
 
-function structuredToolResult(structuredContent, text) {
+function structuredToolResult(structuredContent, text, meta) {
   return {
     content: text ? [{ type: "text", text }] : [],
     structuredContent,
+    ...(meta ? { _meta: meta } : {}),
   };
 }
 
 function parseBoolEnv(value, fallback = true) {
   if (value === undefined || value === "") return fallback;
   return !/^(false|0|no|off)$/i.test(String(value).trim());
+}
+
+function buildQrCard(session) {
+  const pngSrc = renderQrPngDataUri(session.qrcodeUrl, { margin: 4, pixelSize: 8 });
+  const elements = [
+    { tag: "img", src: pngSrc, alt: "微信 ClawBot 扫码二维码" },
+    { tag: "markdown", content: `请使用**手机微信**扫描上方二维码并点击确认。\n当前状态：${session.message || "等待扫码..."}` },
+  ];
+  if (session.status === "need_verifycode") {
+    elements.push({
+      tag: "form",
+      name: "verify_form",
+      elements: [
+        { tag: "input", name: "verify_code", label: "手机显示的数字验证码", placeholder: "输入验证码后点提交", required: true },
+        { tag: "button", text: "提交验证码", type: "primary_filled", form_action_type: "submit", behaviors: [{ type: "callback", value: { op: "verify", token: session.token } }] },
+      ],
+    });
+  }
+  elements.push({
+    tag: "column_set",
+    columns: [
+      {
+        weight: 1,
+        elements: [{ tag: "button", text: "我已扫码，检查状态", type: "primary_filled", behaviors: [{ type: "callback", value: { op: "poll" } }] }],
+      },
+      {
+        weight: 1,
+        elements: [{ tag: "button", text: "刷新二维码", type: "default", behaviors: [{ type: "callback", value: { op: "refresh" } }] }],
+      },
+    ],
+  });
+  return {
+    schema: "2.0",
+    config: {
+      callback_tool: "wechat_login_card_action",
+      summary: { content: "微信 ClawBot 扫码绑定二维码" },
+    },
+    header: { title: { tag: "plain_text", content: "微信 ClawBot 扫码绑定" } },
+    body: { elements },
+  };
+}
+
+function buildConnectedCard(status) {
+  return {
+    schema: "2.0",
+    config: {
+      summary: { content: status.detail || "已绑定微信 ClawBot" },
+    },
+    header: { title: { tag: "plain_text", content: "微信 ClawBot 已连接" } },
+    body: {
+      elements: [
+        { tag: "div", icon: "check", text: status.detail || "微信扫码绑定成功，现在可以直接在微信给主助手发消息。" },
+      ],
+    },
+  };
 }
 
 const LOGIN_TOOLS = [
@@ -61,6 +117,18 @@ const LOGIN_TOOLS = [
     inputSchema: { type: "object", properties: {} },
     _meta: { ui: { visibility: ["app"] }, "hob/login": "logout" },
   },
+  {
+    name: "wechat_login_card_action",
+    description: "Handle button callbacks from the WeChat QR login card.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        card_id: { type: "string" },
+        action: { type: "object" },
+      },
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
 ];
 
 const MODEL_TOOLS = [
@@ -72,8 +140,13 @@ const MODEL_TOOLS = [
   },
   {
     name: "wechat_login_qr",
-    description: "发起微信 ClawBot 扫码绑定并返回扫码页面链接与终端二维码，方便在对话中直接扫码登录。",
-    inputSchema: { type: "object", properties: {} },
+    description: "发起微信 ClawBot 扫码绑定，并在对话中直接展示可扫描的二维码卡片。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        refresh: { type: "boolean", description: "是否强制刷新新二维码" },
+      },
+    },
     annotations: { readOnlyHint: false },
   },
   {
@@ -131,20 +204,12 @@ export function createWeixinServer(options = {}) {
     fetch: options.fetch,
   });
 
-  let bridge;
-  const qrPage = options.qrPage !== undefined
-    ? options.qrPage
-    : createQrPageServer({
-        getLoginState: (token) => bridge?.getQrSession(token),
-        submitVerifyCode: (token, code) => bridge?.submitVerifyCode(token, code),
-      });
-
-  bridge = createWeixinBridge({
+  const bridge = createWeixinBridge({
     config,
     store,
     ilink,
     hob,
-    qrPage,
+    qrPage: null,
     onAuthChanged: () => {
       notify?.({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
     },
@@ -167,14 +232,18 @@ export function createWeixinServer(options = {}) {
         const session = await bridge.startQrLogin();
         return structuredToolResult({
           kind: "device_code",
-          url: session.displayUrl || session.qrcodeUrl,
-          userCode: "请打开网页并用微信扫码确认",
+          url: session.qrcodeUrl,
+          userCode: "在主助手发「登录微信」可直接显示二维码",
           expiresAt: session.expiresAt,
           interval: 2,
         });
       }
       if (name === "wechat_login_poll") {
-        return structuredToolResult(bridge.pollQrLogin());
+        const res = bridge.pollQrLogin();
+        return structuredToolResult({
+          state: res.state,
+          ...(res.message ? { message: res.message } : {}),
+        });
       }
       if (name === "wechat_login_logout") {
         await bridge.logout();
@@ -185,20 +254,84 @@ export function createWeixinServer(options = {}) {
         return structuredToolResult(status, JSON.stringify(status, null, 2));
       }
       if (name === "wechat_login_qr") {
-        const session = await bridge.startQrLogin();
+        const session = await bridge.startQrLogin({ force: args.refresh === true });
+        const card = buildQrCard(session);
         let asciiQr = "";
         try { asciiQr = renderQrText(session.qrcodeUrl, 1); } catch { /* ignore */ }
-        const text = [
-          "请用手机微信扫描二维码完成 ClawBot 绑定：",
-          `扫码页面：${session.displayUrl || session.qrcodeUrl}`,
-          `微信原始链接：${session.qrcodeUrl}`,
-          asciiQr ? `\n\`\`\`\n${asciiQr}\n\`\`\`` : "",
-        ].filter(Boolean).join("\n");
-        return structuredToolResult({
-          url: session.displayUrl || session.qrcodeUrl,
-          qrcodeUrl: session.qrcodeUrl,
-          expiresAt: session.expiresAt,
-        }, text);
+        return structuredToolResult(
+          {
+            url: session.qrcodeUrl,
+            expiresAt: session.expiresAt,
+          },
+          [
+            "已在上方卡片展示微信扫码登录二维码，请使用手机微信扫一扫并确认授权。",
+            `备用微信链接：${session.qrcodeUrl}`,
+            asciiQr ? `\n\`\`\`\n${asciiQr}\n\`\`\`` : "",
+          ].filter(Boolean).join("\n"),
+          { "hob/card": card },
+        );
+      }
+      if (name === "wechat_login_card_action") {
+        const action = args.action && typeof args.action === "object" ? args.action : {};
+        const op = action.value?.op || action.op;
+        if (op === "verify") {
+          const code = String(action.form_value?.verify_code || "").trim();
+          const token = String(action.value?.token || "");
+          if (!code) {
+            return {
+              content: [],
+              _meta: { "hob/errors": { verify_code: "请输入手机微信上显示的数字验证码" } },
+            };
+          }
+          bridge.submitVerifyCode(token, code);
+          const session = bridge.getQrSession(token);
+          return {
+            content: [],
+            _meta: {
+              ...(session ? { "hob/card": buildQrCard(session) } : {}),
+              "hob/toast": { type: "info", content: "验证码已提交，请在手机确认或稍后点检查状态" },
+            },
+          };
+        }
+        if (op === "refresh") {
+          const session = await bridge.startQrLogin({ force: true });
+          return {
+            content: [],
+            _meta: {
+              "hob/card": buildQrCard(session),
+              "hob/toast": { type: "info", content: "二维码已刷新" },
+            },
+          };
+        }
+        const poll = bridge.pollQrLogin();
+        if (poll.state === "done") {
+          const st = bridge.getLoginStatus();
+          return {
+            content: [{ type: "text", text: "微信 ClawBot 扫码绑定成功！" }],
+            _meta: {
+              "hob/card": buildConnectedCard(st),
+              "hob/toast": { type: "success", content: "微信 ClawBot 绑定成功" },
+            },
+          };
+        }
+        if (poll.state === "error") {
+          const session = await bridge.startQrLogin({ force: true });
+          return {
+            content: [],
+            _meta: {
+              "hob/card": buildQrCard(session),
+              "hob/toast": { type: "warning", content: `${poll.message || "原二维码已失效"}，已为你自动刷新` },
+            },
+          };
+        }
+        const activeSession = await bridge.startQrLogin();
+        return {
+          content: [],
+          _meta: {
+            "hob/card": buildQrCard(activeSession),
+            "hob/toast": { type: "info", content: activeSession.message || "正在等待手机扫码确认..." },
+          },
+        };
       }
       if (name === "wechat_send_message") {
         const text = typeof args.text === "string" ? args.text.trim() : "";

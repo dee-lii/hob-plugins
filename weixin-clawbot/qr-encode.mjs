@@ -1,7 +1,8 @@
 /**
  * 零依赖纯 JS QR Code 编码器（ISO/IEC 18004，Byte 模式，ECC 等级 L，版本 1-10，支持最大 271 字节）。
- * 用于在本地二维码页面输出清晰的 SVG 二维码与终端半块字符二维码。
+ * 支持输出 SVG、PNG（data:image/png;base64）与终端半块字符二维码。
  */
+import { deflateSync } from "node:zlib";
 
 // [version, totalCodewords, ecPerBlock, g1Count, g1Data, g2Count, g2Data, alignPositions]
 const VERSION_SPECS = [
@@ -29,6 +30,28 @@ const GF_LOG = new Uint8Array(256);
     if (x & 0x100) x ^= 0x11d;
   }
   for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255];
+}
+
+const CRC_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  CRC_TABLE[n] = c >>> 0;
+}
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, "ascii");
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
 }
 
 function gfMul(a, b) {
@@ -82,7 +105,7 @@ function encodeDataCodewords(bytes, version) {
   const pushBits = (val, len) => {
     for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1);
   };
-  pushBits(0b0100, 4); // Byte mode
+  pushBits(0b0100, 4);
   pushBits(bytes.length, version >= 10 ? 16 : 8);
   for (const byte of bytes) pushBits(byte, 8);
   const maxBits = dataCodewords * 8;
@@ -132,7 +155,6 @@ function interleaveCodewords(data, version) {
 }
 
 function formatBits(mask) {
-  // ECC Level L = 01, format = (01 << 3) | mask
   const data = (0b01 << 3) | mask;
   let rem = data << 10;
   const gen = 0b10100110111;
@@ -179,13 +201,11 @@ function buildMatrix(codewords, version) {
   placeFinder(0, size - 7);
   placeFinder(size - 7, 0);
 
-  // Timing patterns
   for (let i = 8; i < size - 8; i++) {
     setModule(6, i, i % 2 === 0);
     setModule(i, 6, i % 2 === 0);
   }
 
-  // Alignment patterns
   const align = VERSION_SPECS[version][7];
   for (const r of align) {
     for (const c of align) {
@@ -199,10 +219,8 @@ function buildMatrix(codewords, version) {
     }
   }
 
-  // Dark module
   setModule(size - 8, 8, true);
 
-  // Reserve format info
   for (let i = 0; i <= 8; i++) {
     if (i !== 6) {
       reserved[8][i] = 1;
@@ -214,7 +232,6 @@ function buildMatrix(codewords, version) {
     reserved[size - 1 - i][8] = 1;
   }
 
-  // Version info (V7+)
   if (version >= 7) {
     const bits = versionBits(version);
     for (let i = 0; i < 18; i++) {
@@ -226,7 +243,6 @@ function buildMatrix(codewords, version) {
     }
   }
 
-  // Place data bits
   const bitStream = [];
   for (const byte of codewords) {
     for (let b = 7; b >= 0; b--) bitStream.push((byte >>> b) & 1);
@@ -272,7 +288,6 @@ function applyMask(base, mask) {
     }
   }
 
-  // Write format info
   const fmt = formatBits(mask);
   for (let i = 0; i <= 5; i++) masked[8][i] = (fmt >>> (14 - i)) & 1;
   masked[8][7] = (fmt >>> 8) & 1;
@@ -289,7 +304,6 @@ function penaltyScore(mat) {
   const size = mat.length;
   let score = 0;
 
-  // Rule 1: 5+ consecutive same color
   for (let r = 0; r < size; r++) {
     let runColor = mat[r][0];
     let runLen = 1;
@@ -317,7 +331,6 @@ function penaltyScore(mat) {
     if (runLen >= 5) score += 3 + (runLen - 5);
   }
 
-  // Rule 2: 2x2 blocks
   for (let r = 0; r < size - 1; r++) {
     for (let c = 0; c < size - 1; c++) {
       const v = mat[r][c];
@@ -325,7 +338,6 @@ function penaltyScore(mat) {
     }
   }
 
-  // Rule 3: finder-like 1:1:3:1:1 patterns
   const matchFinder = (arr) => {
     let hits = 0;
     for (let i = 0; i <= arr.length - 11; i++) {
@@ -347,7 +359,6 @@ function penaltyScore(mat) {
     score += matchFinder(col);
   }
 
-  // Rule 4: dark ratio
   let dark = 0;
   for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) if (mat[r][c] === 1) dark++;
   const pct = (dark * 100) / (size * size);
@@ -401,6 +412,48 @@ export function renderQrSvg(text, { margin = 4, pixelSize = 6 } = {}) {
     `<path d="${rects.join("")}" fill="#111111"/>`,
     `</svg>`,
   ].join("");
+}
+
+/** 生成标准 8-bit 灰度 PNG 二维码缓冲区（纯 Node.js zlib，无外部依赖）。 */
+export function renderQrPngBuffer(text, { margin = 4, pixelSize = 8 } = {}) {
+  const { size, modules } = encodeQrMatrix(text);
+  const dim = (size + margin * 2) * pixelSize;
+  const stride = dim + 1;
+  const raw = Buffer.alloc(stride * dim, 255);
+
+  for (let y = 0; y < dim; y++) {
+    const rowOffset = y * stride;
+    raw[rowOffset] = 0; // PNG filter type 0 (None)
+    const mr = Math.floor(y / pixelSize) - margin;
+    if (mr < 0 || mr >= size) continue;
+    const modRow = modules[mr];
+    for (let c = 0; c < size; c++) {
+      if (!modRow[c]) continue;
+      const xStart = (c + margin) * pixelSize + 1;
+      raw.fill(17, rowOffset + xStart, rowOffset + xStart + pixelSize);
+    }
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(dim, 0);
+  ihdr.writeUInt32BE(dim, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 0; // grayscale
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw, { level: 9 })),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+/** 返回可用于 Hob 卡片 img.src 的 data:image/png;base64,... 字符串。 */
+export function renderQrPngDataUri(text, options) {
+  return `data:image/png;base64,${renderQrPngBuffer(text, options).toString("base64")}`;
 }
 
 /** 渲染为终端 / 等宽文本半块字符二维码。 */

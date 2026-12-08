@@ -142,7 +142,6 @@
         "mcp.json",
         "plugin.json",
         "qr-encode.mjs",
-        "qr-page.mjs",
         "server.mjs",
         "skills/weixin-clawbot/SKILL.md",
         "state-store.mjs",

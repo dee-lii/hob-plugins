@@ -1,16 +1,15 @@
 {
   "name": "weixin-clawbot",
   "displayName": "微信 ClawBot",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Connect official WeChat ClawBot (iLink protocol) to your Hob main assistant for bidirectional messaging, ask-before-act approvals, background job notifications, and encrypted media/file transfer.",
   "homepage": "https://github.com/FFatTiger/hob-plugins",
   "userConfig": {
     "HOB_URL": {
       "type": "string",
       "title": "Hob 服务地址",
-      "description": "本插件连接的 Hob 服务端地址，本机默认 http://127.0.0.1:30148。",
-      "default": "http://127.0.0.1:30148",
-      "required": true
+      "description": "容器/本机内部连接 Hob 的地址，通常保持默认 http://127.0.0.1:30148 即可。",
+      "default": "http://127.0.0.1:30148"
     },
     "HOB_PASSWORD": {
       "type": "string",
@@ -86,7 +85,7 @@
         "en": "Connect official WeChat ClawBot (iLink protocol) to your Hob main assistant for bidirectional chat, interactive approvals, job notifications, and encrypted media transfer."
       },
       "description": {
-        "zh": "将你的 Hob 主助手接入微信官方 ClawBot（基于 iLink HTTP/JSON 长轮询协议，无需灰色模拟客户端）：\n1. 在插件详情页填入 Hob 登录密码后点击「登录」，用手机微信扫码即可绑定。\n2. 在微信里直接给 ClawBot 发消息，即可实时转发给 Hob 主助手并将回复回传到微信。\n3. 支持 Hob 的「执行前先问你」审批确认卡：在微信端直接回复 A / B / C 或 同意 / 拒绝即可完成审批。\n4. 支持主助手后台任务状态推送、定时汇报主动触达，以及图片/文件的 AES-128-ECB 加密收发。",
+        "zh": "将你的 Hob 主助手接入微信官方 ClawBot（基于 iLink HTTP/JSON 长轮询协议，无需灰色模拟客户端）：\n1. 在插件详情页填入 Hob 登录密码后保存。\n2. 直接在主助手对话发送「登录微信」，即可在对话卡片内直接展示可扫描二维码（Docker/远程部署同样可用）；也可在插件页点「登录」打开微信扫码链接。\n3. 扫码绑定后，在微信里直接给 ClawBot 发消息即可与 Hob 主助手双向对话、回复 A/B/C 审批确认、接收后台任务进度及收发图片文件。",
         "en": "Bridge your Hob main assistant to the official WeChat ClawBot via the iLink HTTP/JSON long-polling protocol:\n1. Enter your Hob password and click Sign In to bind via WeChat QR scan.\n2. Send messages directly from WeChat to your Hob main assistant and receive replies in real time.\n3. Answer Hob ask-before-act approval prompts directly from WeChat (reply A/B/C or approve/reject).\n4. Receive background job and proactive notifications, plus encrypted image and file transfers via WeChat CDN."
       },
       "risk": {

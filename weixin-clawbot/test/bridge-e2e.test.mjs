@@ -376,24 +376,34 @@ test("微信 ClawBot 插件完整端到端流程：扫码登录 -> 双向收发�
     const loginRoles = listed.tools.filter((t) => t._meta?.["hob/login"]).map((t) => t._meta["hob/login"]);
     assert.deepEqual(loginRoles.sort(), ["logout", "poll", "start", "status"]);
 
-    // 1. 初始未登录 -> start 获取本地二维码页面 -> poll 直到 confirmed
+    // 1. 初始未登录 -> wechat_login_qr 返回带 PNG 二维码的 hob/card -> wechat_login_start 返回真实微信链接 -> poll & 卡片回调确认
     const st0 = await mcp.callTool("wechat_login_status");
     assert.equal(st0.structuredContent.signedIn, false);
+
+    const qrToolRes = await mcp.callTool("wechat_login_qr");
+    assert.equal(qrToolRes.isError, undefined);
+    const qrCard = qrToolRes._meta?.["hob/card"];
+    assert.equal(qrCard?.schema, "2.0");
+    assert.equal(qrCard?.config?.callback_tool, "wechat_login_card_action");
+    const qrImg = qrCard?.body?.elements?.find((el) => el.tag === "img");
+    assert.ok(qrImg?.src?.startsWith("data:image/png;base64,"), "QR card must embed data:image/png;base64");
 
     const started = await mcp.callTool("wechat_login_start");
     assert.equal(started.isError, undefined, `wechat_login_start failed: ${JSON.stringify(started)}`);
     assert.equal(started.structuredContent.kind, "device_code");
-    assert.ok(started.structuredContent.url.startsWith("http://127.0.0.1:"));
-
-    const qrPageRes = await fetch(started.structuredContent.url);
-    assert.equal(qrPageRes.status, 200);
-    const qrHtml = await qrPageRes.text();
-    assert.ok(qrHtml.includes("<svg"));
+    assert.equal(started.structuredContent.url, "https://liteapp.weixin.qq.com/q/test-qr-1");
 
     await waitFor(async () => {
       const poll = await mcp.callTool("wechat_login_poll");
       return poll.structuredContent.state === "done";
     });
+
+    const cardDone = await mcp.callTool("wechat_login_card_action", {
+      card_id: "card-1",
+      action: { value: { op: "poll" } },
+    });
+    assert.equal(cardDone._meta?.["hob/toast"]?.type, "success");
+    assert.equal(cardDone._meta?.["hob/card"]?.header?.title?.content, "微信 ClawBot 已连接");
 
     const credPath = join(dataDir, "credentials.json");
     const creds = JSON.parse(readFileSync(credPath, "utf8"));

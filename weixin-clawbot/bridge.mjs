@@ -42,15 +42,6 @@ const MIME_BY_EXT = {
   ".zip": "application/zip",
 };
 
-function isLocalHostname(urlString) {
-  try {
-    const host = new URL(urlString).hostname.toLowerCase();
-    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
-  } catch {
-    return false;
-  }
-}
-
 function parseAllowList(raw) {
   return String(raw || "")
     .split(/[,\n\r]+/)
@@ -824,8 +815,8 @@ export function createWeixinBridge({
     }
   }
 
-  async function startQrLogin() {
-    if (activeQr && !activeQr.done && Date.now() < activeQr.expiresAtMs) {
+  async function startQrLogin({ force = false } = {}) {
+    if (!force && activeQr && !activeQr.done && Date.now() < activeQr.expiresAtMs) {
       return activeQr;
     }
     if (activeQr) activeQr.abortController.abort();
@@ -841,6 +832,7 @@ export function createWeixinBridge({
       token,
       qrcode: qrResp.qrcode,
       qrcodeUrl: qrResp.qrcode_img_content,
+      displayUrl: qrResp.qrcode_img_content,
       pollBaseUrl: defaultBaseUrl,
       status: "wait",
       pollState: "pending",
@@ -853,20 +845,15 @@ export function createWeixinBridge({
     activeQr = session;
     qrSessions.set(token, session);
 
-    if (qrPage && isLocalHostname(hob.baseUrl)) {
-      session.displayUrl = await qrPage.buildQrUrl(token);
-    } else {
-      session.displayUrl = session.qrcodeUrl;
-    }
     void runQrBackgroundPoller(session);
     return session;
   }
 
   function pollQrLogin() {
     if (!activeQr) return { state: "error", message: "当前没有进行中的扫码登录" };
-    if (activeQr.pollState === "done") return { state: "done" };
-    if (activeQr.pollState === "error") return { state: "error", message: activeQr.message };
-    return { state: "pending" };
+    if (activeQr.pollState === "done") return { state: "done", status: activeQr.status, message: activeQr.message };
+    if (activeQr.pollState === "error") return { state: "error", status: activeQr.status, message: activeQr.message };
+    return { state: "pending", status: activeQr.status, message: activeQr.message, qrcodeUrl: activeQr.qrcodeUrl };
   }
 
   function getLoginStatus() {
