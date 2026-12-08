@@ -1,0 +1,98 @@
+{
+  "name": "weixin-clawbot",
+  "displayName": "微信 ClawBot",
+  "version": "1.0.0",
+  "description": "Connect official WeChat ClawBot (iLink protocol) to your Hob main assistant for bidirectional messaging, ask-before-act approvals, background job notifications, and encrypted media/file transfer.",
+  "homepage": "https://github.com/FFatTiger/hob-plugins",
+  "userConfig": {
+    "HOB_URL": {
+      "type": "string",
+      "title": "Hob 服务地址",
+      "description": "本插件连接的 Hob 服务端地址，本机默认 http://127.0.0.1:30148。",
+      "default": "http://127.0.0.1:30148",
+      "required": true
+    },
+    "HOB_PASSWORD": {
+      "type": "string",
+      "title": "Hob 登录密码",
+      "description": "用于以本地授权客户端身份登录 Hob 并收发主助手消息与审批（仅保存在本机 secrets.json）。",
+      "required": true,
+      "sensitive": true
+    },
+    "TARGET_ASSISTANT_ID": {
+      "type": "string",
+      "title": "目标助手 ID",
+      "description": "默认接入主助手 hob，如需桥接到其他助手可填写对应助手 ID。",
+      "default": "hob"
+    },
+    "ALLOW_USER_IDS": {
+      "type": "string",
+      "title": "允许的微信用户 ID（白名单）",
+      "description": "多个 ilink_user_id 用英文逗号分隔；留空时默认仅允许扫码绑定的本人账号交互。"
+    },
+    "PUSH_TARGET_USER_ID": {
+      "type": "string",
+      "title": "主动推送默认接收人",
+      "description": "定时汇报或任务完成等主动消息的默认微信 ilink_user_id；留空则发给扫码绑定用户或最近对话的授权用户。"
+    },
+    "NOTIFY_JOB_EVENTS": {
+      "type": "boolean",
+      "title": "推送后台任务状态",
+      "description": "主助手派出的后台任务启动与结束时，自动将简报发送到微信。",
+      "default": true
+    },
+    "SEND_TYPING": {
+      "type": "boolean",
+      "title": "显示「对方正在输入」",
+      "description": "主助手正在思考或执行工具时，向微信端发送正在输入状态提示。",
+      "default": true
+    },
+    "ILINK_BASE_URL": {
+      "type": "string",
+      "title": "iLink API 地址",
+      "description": "微信官方 ClawBot iLink 服务根地址，通常保持默认即可。",
+      "default": "https://ilinkai.weixin.qq.com"
+    },
+    "ILINK_CDN_BASE_URL": {
+      "type": "string",
+      "title": "iLink CDN 地址",
+      "description": "微信图片、文件收发加密传输 CDN 地址，通常保持默认即可。",
+      "default": "https://novac2c.cdn.weixin.qq.com/c2c"
+    },
+    "BOT_TOKEN": {
+      "type": "string",
+      "title": "Bot Token（可选手动填写）",
+      "description": "留空即可，启用后在上方点「登录」使用手机微信扫码自动获取；如已有 iLink bot_token 也可直接填入。",
+      "sensitive": true
+    }
+  },
+  "extensions": {
+    "com.hob.plugins": {
+      "icon": "icon.svg",
+      "publisher": "Community",
+      "sourceUrl": "https://github.com/FFatTiger/hob-plugins",
+      "unofficial": true,
+      "reviewedVersion": "2.4.10",
+      "keepAlive": true,
+      "categories": [
+        "communication",
+        "productivity"
+      ],
+      "permissions": [
+        "network"
+      ],
+      "summary": {
+        "zh": "接入微信官方 ClawBot（iLink 协议），支持微信扫码绑定后直接与 Hob 主助手双向对话、回复审批确认、接收任务进度推送及收发图片文件。",
+        "en": "Connect official WeChat ClawBot (iLink protocol) to your Hob main assistant for bidirectional chat, interactive approvals, job notifications, and encrypted media transfer."
+      },
+      "description": {
+        "zh": "将你的 Hob 主助手接入微信官方 ClawBot（基于 iLink HTTP/JSON 长轮询协议，无需灰色模拟客户端）：\n1. 在插件详情页填入 Hob 登录密码后点击「登录」，用手机微信扫码即可绑定。\n2. 在微信里直接给 ClawBot 发消息，即可实时转发给 Hob 主助手并将回复回传到微信。\n3. 支持 Hob 的「执行前先问你」审批确认卡：在微信端直接回复 A / B / C 或 同意 / 拒绝即可完成审批。\n4. 支持主助手后台任务状态推送、定时汇报主动触达，以及图片/文件的 AES-128-ECB 加密收发。",
+        "en": "Bridge your Hob main assistant to the official WeChat ClawBot via the iLink HTTP/JSON long-polling protocol:\n1. Enter your Hob password and click Sign In to bind via WeChat QR scan.\n2. Send messages directly from WeChat to your Hob main assistant and receive replies in real time.\n3. Answer Hob ask-before-act approval prompts directly from WeChat (reply A/B/C or approve/reject).\n4. Receive background job and proactive notifications, plus encrypted image and file transfers via WeChat CDN."
+      },
+      "risk": {
+        "zh": "非官方社区插件。插件会保持本地常驻 MCP 进程，连接微信官方 iLink 接口（ilinkai.weixin.qq.com 与 novac2c.cdn.weixin.qq.com）以及你配置的 Hob 服务端接口，并在插件数据目录中保存微信 bot_token 与上下文凭证。建议仅绑定本人账号（或配置 ALLOW_USER_IDS 白名单），避免无关微信联系人触发主助手操作。",
+        "en": "Unofficial community plugin. It runs a persistent local stdio MCP bridge that connects to WeChat iLink endpoints (ilinkai.weixin.qq.com and novac2c.cdn.weixin.qq.com) and your configured Hob server, storing WeChat bot credentials locally in plugin_data. Keep ALLOW_USER_IDS restricted or rely on automatic owner binding so unauthorized WeChat users cannot trigger your assistant."
+      }
+    }
+  }
+}

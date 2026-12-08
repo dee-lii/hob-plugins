@@ -1,0 +1,223 @@
+/**
+ * 微信消息格式化与审批答复解析工具：
+ * 1. 清理微信端渲染不佳的 Markdown 语法并按长度切片；
+ * 2. 将 Hob 审批卡与后台任务事件渲染为清晰的微信文本；
+ * 3. 安全解析用户在微信端的简洁审批答复（仅匹配显式指令或选项，避免误吞普通对话）。
+ */
+
+/** 清理微信端不支持或易错乱的 Markdown 语法，保留正文与代码块可读性。 */
+export function formatWeixinMarkdown(text) {
+  let out = String(text || "");
+  const codeBlocks = [];
+  out = out.replace(/```[\s\S]*?```/g, (block) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(block);
+    return `\u0000CODE_BLOCK_${idx}\u0000`;
+  });
+
+  // 移除图片语法 ![alt](url)，图片附件已通过媒体通道单独发送
+  out = out.replace(/!\[[^\]]*\]\([^)]*\)/g, "");
+  // 简化过多井号标题（H4-H6 -> 加粗文本）
+  out = out.replace(/^#{4,6}\s+(.+)$/gm, "**$1**");
+  // 把 Markdown 链接 [文本](url) 转为更适合微信复制的格式
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label, url) => (
+    label.trim() === url.trim() ? url : `${label} (${url})`
+  ));
+  out = out.replace(/\n{3,}/g, "\n\n").trim();
+
+  out = out.replace(/\u0000CODE_BLOCK_(\d+)\u0000/g, (_, idx) => codeBlocks[Number(idx)] ?? "");
+  return out;
+}
+
+/** 按换行边界将长文本拆分为多条适合微信发送的消息块。 */
+export function splitWeixinText(text, maxLen = 3500) {
+  const input = String(text || "").trim();
+  if (!input) return [];
+  if (input.length <= maxLen) return [input];
+
+  const chunks = [];
+  let rest = input;
+  while (rest.length > maxLen) {
+    let cut = rest.lastIndexOf("\n\n", maxLen);
+    if (cut < Math.floor(maxLen * 0.4)) cut = rest.lastIndexOf("\n", maxLen);
+    if (cut < Math.floor(maxLen * 0.4)) cut = maxLen;
+    chunks.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest) chunks.push(rest);
+  return chunks.filter(Boolean);
+}
+
+/** 将 Hob Approval 审批对象格式化为微信可读卡片消息。 */
+export function formatApprovalMessage(approval) {
+  const lines = [`【Hob 请求确认】${approval.title}`];
+  if (approval.detail?.trim()) lines.push(approval.detail.trim());
+
+  if (Array.isArray(approval.questions) && approval.questions.length > 0) {
+    lines.push("");
+    approval.questions.forEach((q, idx) => {
+      const n = idx + 1;
+      lines.push(`${n}. ${q.title}${q.why ? `（${q.why}）` : ""}`);
+      if (q.input) {
+        lines.push(`   [填空(${q.input})${q.placeholder ? `：${q.placeholder}` : ""}]`);
+      } else {
+        for (const opt of q.options || []) {
+          const rec = q.recommended === opt.key ? "（推荐）" : "";
+          const always = opt.always ? "（以后同类直接执行）" : "";
+          lines.push(`   ${opt.key}. ${opt.label}${rec}${always}`);
+        }
+      }
+    });
+    lines.push("");
+    lines.push("请按题号回复，例如：/reply 1:A 2:文本内容");
+  } else {
+    if (Array.isArray(approval.options) && approval.options.length > 0) {
+      lines.push("");
+      for (const opt of approval.options) {
+        const rec = approval.recommended === opt.key ? "（推荐）" : "";
+        const always = opt.always ? "（以后同类直接允许）" : "";
+        lines.push(`${opt.key}. ${opt.label}${rec}${always}`);
+      }
+    }
+    lines.push("");
+    lines.push(`可直接回复选项字母（A / B / C）或 同意 / 拒绝；自定义说明请发：/reply 你的回复`);
+    lines.push(`审批编号：${approval.id}`);
+  }
+  return lines.join("\n");
+}
+
+function isNegativeLabel(label) {
+  return /拒绝|不同意|取消|停止|不要|不|跳过|放弃|deny|reject|cancel|no\b/i.test(String(label || ""));
+}
+
+function pickQuickOption(options, intent) {
+  if (!Array.isArray(options) || !options.length) return null;
+  if (intent === "approve") {
+    return options.find((opt) => /允许|同意|确认|继续|批准|执行|是|allow|approve|yes/i.test(opt.label))
+      || options.find((opt) => !isNegativeLabel(opt.label))
+      || options[0];
+  }
+  if (intent === "reject") {
+    return options.find((opt) => isNegativeLabel(opt.label))
+      || (options.length >= 2 ? options[1] : options[0]);
+  }
+  return null;
+}
+
+function parseSingleQuestionPayload(approval, rawReply) {
+  const trimmed = rawReply.trim();
+  const letterMatch = /^(?:选(?:择)?\s*)?([ABCabc])(?:[.。、\s]*)$/.exec(trimmed);
+  if (letterMatch && Array.isArray(approval.options)) {
+    const key = letterMatch[1].toUpperCase();
+    if (approval.options.some((opt) => opt.key === key)) return { key };
+  }
+  if (/^(?:同意|确认|批准|允许|继续|好|好的|可以|yes|ok|y)$/i.test(trimmed)) {
+    const opt = pickQuickOption(approval.options, "approve");
+    if (opt) return { key: opt.key };
+  }
+  if (/^(?:拒绝|不同意|取消|不要|不行|算了|停止|no|n|reject|cancel)$/i.test(trimmed)) {
+    const opt = pickQuickOption(approval.options, "reject");
+    if (opt) return { key: opt.key };
+  }
+  return null;
+}
+
+function parseMultiQuestionPayload(approval, rawText) {
+  const questions = approval.questions || [];
+  if (!questions.length) return null;
+  const answers = new Array(questions.length).fill(null);
+  const parts = rawText
+    .split(/(?=(?:^|\s)\d+\s*[:：])/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  for (const part of parts) {
+    const m = /^(\d+)\s*[:：]\s*(.+)$/s.exec(part);
+    if (!m) continue;
+    const idx = Number(m[1]) - 1;
+    const val = m[2].trim();
+    if (idx < 0 || idx >= questions.length || !val) continue;
+    const q = questions[idx];
+    if (q.input) {
+      answers[idx] = { text: val };
+    } else {
+      const upper = val.toUpperCase();
+      if (q.options?.some((opt) => opt.key === upper)) answers[idx] = { key: upper };
+      else answers[idx] = { text: val };
+    }
+  }
+  if (answers.some((item) => item === null)) return null;
+  return { answers };
+}
+
+/**
+ * 解析微信用户发来的审批答复；若不匹配审批答复语法则返回 null（交回普通对话流程）。
+ */
+export function parseWeixinApprovalReply(text, pendingApprovals) {
+  if (!Array.isArray(pendingApprovals) || pendingApprovals.length === 0) return null;
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return null;
+
+  // 1. 显式带编号：#ap-xxx <内容>
+  const explicitId = /^#([A-Za-z0-9_-]+)\s+([\s\S]+)$/.exec(trimmed);
+  if (explicitId) {
+    const target = pendingApprovals.find((item) => item.id === explicitId[1]);
+    if (!target) return { error: `未找到待确认审批 ${explicitId[1]}（可能已过期或已处理）` };
+    const rest = explicitId[2].trim();
+    if (target.questions?.length) {
+      const multi = parseMultiQuestionPayload(target, rest);
+      if (!multi) return { error: "多问题审批请按格式填写全部题目，例如：#id 1:A 2:文本" };
+      return { approval: target, body: multi };
+    }
+    const quick = parseSingleQuestionPayload(target, rest);
+    return { approval: target, body: quick ?? { text: rest } };
+  }
+
+  // 默认指向最新的一条待确认审批
+  const latest = pendingApprovals[pendingApprovals.length - 1];
+
+  // 2. 显式命令 /reply 或 /approve
+  const cmdMatch = /^\/(?:reply|approve)\s+([\s\S]+)$/i.exec(trimmed);
+  if (cmdMatch) {
+    const rest = cmdMatch[1].trim();
+    if (latest.questions?.length) {
+      const multi = parseMultiQuestionPayload(latest, rest);
+      if (!multi) return { error: "多问题审批请按格式填写全部题目，例如：/reply 1:A 2:文本" };
+      return { approval: latest, body: multi };
+    }
+    const quick = parseSingleQuestionPayload(latest, rest);
+    return { approval: latest, body: quick ?? { text: rest } };
+  }
+
+  // 3. 多题卡直接以 1:... 2:... 回复
+  if (latest.questions?.length) {
+    const multi = parseMultiQuestionPayload(latest, trimmed);
+    if (multi) return { approval: latest, body: multi };
+    return null;
+  }
+
+  // 4. 单题卡仅识别明确的选项字母或快捷确认/拒绝词，避免误吞普通聊天消息
+  const quick = parseSingleQuestionPayload(latest, trimmed);
+  if (quick) return { approval: latest, body: quick };
+  return null;
+}
+
+/** 格式化后台任务进度通知。 */
+export function formatJobMessage(job, phase) {
+  if (phase === "running") {
+    return `⏳ 后台任务已启动：${job.title}`;
+  }
+  const icons = { done: "✅", stuck: "⚠️", failed: "❌", stopped: "⏹️" };
+  const labels = { done: "已完成", stuck: "已卡住", failed: "失败", stopped: "已停止" };
+  const icon = icons[job.status] || "ℹ️";
+  const label = labels[job.status] || job.status;
+  const secs = typeof job.durationMs === "number" ? `（用时 ${(job.durationMs / 1000).toFixed(1)}s）` : "";
+  const lines = [`${icon} 后台任务${label}：${job.title}${secs}`];
+  if (job.statusReason) lines.push(`原因：${job.statusReason}`);
+  if (job.summary?.trim()) {
+    const summary = formatWeixinMarkdown(job.summary.trim());
+    lines.push("");
+    lines.push(summary.length > 1500 ? `${summary.slice(0, 1500)}\n...(完整报告可在 Hob 查看)` : summary);
+  }
+  return lines.join("\n");
+}

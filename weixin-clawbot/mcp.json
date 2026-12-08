@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "weixin-clawbot": {
+      "command": "node",
+      "args": ["${hob.plugin_root}/server.mjs"],
+      "singleConnection": true,
+      "timeout": 60,
+      "env": {
+        "WEIXIN_PLUGIN_DATA": "${hob.plugin_data}",
+        "HOB_URL": "${user_config.HOB_URL}",
+        "HOB_PASSWORD": "${user_config.HOB_PASSWORD}",
+        "TARGET_ASSISTANT_ID": "${user_config.TARGET_ASSISTANT_ID}",
+        "ALLOW_USER_IDS": "${user_config.ALLOW_USER_IDS}",
+        "PUSH_TARGET_USER_ID": "${user_config.PUSH_TARGET_USER_ID}",
+        "NOTIFY_JOB_EVENTS": "${user_config.NOTIFY_JOB_EVENTS}",
+        "SEND_TYPING": "${user_config.SEND_TYPING}",
+        "ILINK_BASE_URL": "${user_config.ILINK_BASE_URL}",
+        "ILINK_CDN_BASE_URL": "${user_config.ILINK_CDN_BASE_URL}",
+        "BOT_TOKEN": "${user_config.BOT_TOKEN}"
+      }
+    }
+  }
+}

@@ -128,6 +128,28 @@
         "skills/opskat/SKILL.md",
         "test/launch.test.mjs"
       ]
+    },
+    {
+      "id": "weixin-clawbot",
+      "path": "weixin-clawbot",
+      "files": [
+        "bridge.mjs",
+        "hob-client.mjs",
+        "icon.svg",
+        "ilink-client.mjs",
+        "ilink-crypto.mjs",
+        "markdown-format.mjs",
+        "mcp.json",
+        "plugin.json",
+        "qr-encode.mjs",
+        "qr-page.mjs",
+        "server.mjs",
+        "skills/weixin-clawbot/SKILL.md",
+        "state-store.mjs",
+        "test/bridge-e2e.test.mjs",
+        "test/crypto-and-qr.test.mjs",
+        "test/manifest.test.mjs"
+      ]
     }
   ]
 }
